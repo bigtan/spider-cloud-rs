@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "backup-to-cloud"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -244,7 +244,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cfmmc-crawler-rs"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-uploader-rs"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "spider-common"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "spider-notify"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "spider-uploader"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aes",
  "base64",
