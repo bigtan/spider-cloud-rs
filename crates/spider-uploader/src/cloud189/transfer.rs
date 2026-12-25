@@ -1,5 +1,3 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::sleep;
@@ -9,6 +7,7 @@ use serde::de::DeserializeOwned;
 use spider_common::retry::backoff_with_jitter;
 use tracing::{info, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::Cloud189Client;
 use super::auth::api_error;
@@ -24,6 +23,7 @@ use super::types::{
 };
 use crate::digest::{CLOUD189_SLICE_SIZE as SLICE_SIZE, FileDigests, PartSpec};
 use crate::error::{Result, UploadError, redact_secret_params, redact_url, snippet};
+use crate::io::SharedFileSource;
 
 impl Cloud189Client {
     pub(super) fn upload_file_with_digests(
@@ -132,6 +132,8 @@ impl Cloud189Client {
         upload_urls: &std::collections::HashMap<String, UploadUrl>,
     ) -> Result<()> {
         let worker_count = self.max_concurrent_chunks.min(parts.len()).max(1);
+        let transfer_client = self.get_transfer_client()?;
+        let file_source = SharedFileSource::new(local)?;
         let next_pos = AtomicUsize::new(0);
         let cancelled = AtomicBool::new(false);
         let allow_loopback_http = self.endpoints.allow_loopback_http;
@@ -141,11 +143,9 @@ impl Cloud189Client {
             for _ in 0..worker_count {
                 let next_pos = &next_pos;
                 let cancelled = &cancelled;
-                let transfer_client = &self.transfer_client;
+                let file_source = &file_source;
 
                 handles.push(scope.spawn(move || -> Result<()> {
-                    let mut file = File::open(local)?;
-
                     loop {
                         if cancelled.load(Ordering::Relaxed) {
                             return Ok(());
@@ -162,7 +162,7 @@ impl Cloud189Client {
 
                         if let Err(err) = upload_single_part(
                             transfer_client,
-                            &mut file,
+                            file_source,
                             part,
                             info,
                             allow_loopback_http,
@@ -236,14 +236,15 @@ impl Cloud189Client {
     }
 
     pub(super) fn upload_get(&self, path: &str, params: &[(String, String)]) -> Result<Response> {
-        let secret = self
-            .config
-            .session
-            .as_ref()
-            .filter(|s| s.is_valid())
-            .ok_or_else(|| UploadError::AuthExpired("missing Cloud189 session".to_string()))?
-            .secret
-            .clone();
+        let secret = Zeroizing::new(
+            self.config
+                .session
+                .as_ref()
+                .filter(|s| s.is_valid())
+                .ok_or_else(|| UploadError::AuthExpired("missing Cloud189 session".to_string()))?
+                .secret
+                .clone(),
+        );
         let plain = encode_param_plain(params)?;
         let encrypted = aes_ecb_hex(plain.as_bytes(), &secret)?;
         let mut url = Url::parse(&format!(
@@ -353,12 +354,29 @@ impl Cloud189Client {
 }
 
 pub(super) fn validate_upload_url(request_url: &str, allow_loopback_http: bool) -> Result<()> {
-    if request_url.starts_with("https://") {
+    let parsed = Url::parse(request_url.trim()).map_err(|_| {
+        UploadError::Protocol(format!(
+            "invalid Cloud189 upload URL: {}",
+            redact_url(request_url)
+        ))
+    })?;
+    if parsed.cannot_be_a_base()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host_str().is_none()
+    {
+        return Err(UploadError::Protocol(format!(
+            "malformed Cloud189 upload URL: {}",
+            redact_url(request_url)
+        )));
+    }
+    if parsed.scheme() == "https" {
         return Ok(());
     }
     if allow_loopback_http
-        && (request_url.starts_with("http://127.0.0.1")
-            || request_url.starts_with("http://localhost"))
+        && parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost"))
     {
         return Ok(());
     }
@@ -370,7 +388,7 @@ pub(super) fn validate_upload_url(request_url: &str, allow_loopback_http: bool) 
 
 fn upload_single_part(
     transfer_client: &Client,
-    file: &mut File,
+    file_source: &SharedFileSource,
     part: &PartSpec,
     info: &UploadUrl,
     allow_loopback_http: bool,
@@ -393,8 +411,7 @@ fn upload_single_part(
             ));
         }
 
-        file.seek(SeekFrom::Start(part.offset))?;
-        let part_reader = file.try_clone()?.take(part.len);
+        let part_reader = file_source.open_section(part.offset, part.len)?;
         let body = Body::sized(part_reader, part.len);
         let result = transfer_client
             .put(&info.request_url)

@@ -3,6 +3,7 @@ use chrono::{Local, NaiveDate};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use url::Url;
 use uuid::Uuid;
 
 /// A temporary sibling file that is cleaned up automatically if dropped before [`Self::persist`].
@@ -112,10 +113,128 @@ impl Drop for AtomicTempFile {
 
 /// Write `data` atomically to `path` via a sibling temporary file with `0o600` permissions on Unix.
 pub fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dir_all(parent)?;
+    }
     let mut temp = AtomicTempFile::new(path)?;
     temp.file_mut().write_all(data)?;
     temp.persist()?;
     Ok(())
+}
+
+/// Create a directory (and parents) and restrict permissions to `0o700` on Unix when newly created.
+pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    let existed = dir.exists();
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if !existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+    Ok(())
+}
+
+/// Cross-platform exclusive advisory file lock on a sibling `.lock` file.
+pub struct FileLockGuard {
+    file: File,
+}
+
+impl FileLockGuard {
+    /// Acquire an exclusive blocking advisory lock on `<parent>/.<name>.lock`.
+    pub fn acquire_sidecar(target_path: &Path) -> io::Result<Self> {
+        let file_name = target_path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "lock target path must include a file name: {}",
+                    target_path.display()
+                ),
+            )
+        })?;
+        let parent = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if target_path
+            .parent()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            create_private_dir_all(parent)?;
+        }
+
+        let lock_path = parent.join(format!(".{}.lock", file_name.to_string_lossy()));
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock_path)?;
+        file.lock()?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Validate that a URL uses `https://` with a non-empty host, or `http://` targeting a loopback address.
+pub fn validate_https_or_loopback_url(raw: &str, field_name: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{field_name} must not be empty");
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|err| anyhow::anyhow!("Invalid URL for {field_name}: {err}"))?;
+
+    match parsed.scheme() {
+        "https" => {
+            if parsed.host_str().is_none() {
+                anyhow::bail!("{field_name} must include a host");
+            }
+            Ok(())
+        }
+        "http" => {
+            if matches!(
+                parsed.host_str(),
+                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+            ) {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "{field_name} must use https:// (insecure http:// is only allowed for localhost / 127.0.0.1 / ::1)"
+                );
+            }
+        }
+        other => {
+            anyhow::bail!("{field_name} has unsupported scheme '{other}': expected https://")
+        }
+    }
+}
+
+/// Trim an optional configuration string and turn blank values into `None`.
+pub fn normalize_opt_trimmed(slot: &mut Option<String>) {
+    if let Some(value) = slot {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            *slot = None;
+        } else if trimmed.len() != value.len() {
+            *slot = Some(trimmed.to_string());
+        }
+    }
+}
+
+/// Turn whitespace-only secret strings into `None` without stripping significant leading/trailing spaces.
+pub fn normalize_opt_secret(slot: &mut Option<String>) {
+    if slot.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        *slot = None;
+    }
 }
 
 /// Read until `buf` is full or EOF, retrying across `Interrupted` errors.
@@ -334,5 +453,32 @@ mod tests {
         assert!(parse_normalized_date(Some("2026061")).is_err());
         assert!(parse_normalized_date(Some("2026-02-30")).is_err());
         assert!(parse_normalized_date(Some("not-a-date")).is_err());
+    }
+
+    #[test]
+    fn validate_https_or_loopback_url_handles_ipv6_and_rejects_external_http() {
+        assert!(validate_https_or_loopback_url("https://api.example.com/v1", "url").is_ok());
+        assert!(validate_https_or_loopback_url("http://localhost:8080/hook", "url").is_ok());
+        assert!(validate_https_or_loopback_url("http://127.0.0.1:9000/hook", "url").is_ok());
+        assert!(validate_https_or_loopback_url("http://[::1]:9000/hook", "url").is_ok());
+
+        assert!(validate_https_or_loopback_url("http://api.example.com/v1", "url").is_err());
+        assert!(validate_https_or_loopback_url("ftp://api.example.com/v1", "url").is_err());
+        assert!(validate_https_or_loopback_url("   ", "url").is_err());
+    }
+
+    #[test]
+    fn file_lock_guard_acquires_and_releases_sidecar_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("spider_common_lock_{}", Uuid::new_v4().simple()));
+        let target = dir.join("config.json");
+        {
+            let _guard = FileLockGuard::acquire_sidecar(&target).unwrap();
+            assert!(dir.join(".config.json.lock").exists());
+        }
+        // Re-acquiring after drop succeeds immediately
+        let _guard2 = FileLockGuard::acquire_sidecar(&target).unwrap();
+        drop(_guard2);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,8 +2,30 @@ use crate::Result;
 use crate::fs::AtomicTempFile;
 use anyhow::Context;
 use std::fs::{self, File};
+use std::io;
 use std::path::Path;
 use tracing::{info, warn};
+
+pub const MIN_ZSTD_LEVEL: i32 = -7;
+pub const MAX_ZSTD_LEVEL: i32 = 22;
+pub const MAX_ARCHIVE_THREADS: u32 = 256;
+
+/// Validate optional zstd compression level (`-7..=22`) and worker thread count (`1..=256`).
+pub fn validate_archive_options(level: Option<i32>, threads: Option<u32>) -> Result<()> {
+    if let Some(lvl) = level
+        && !(MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&lvl)
+    {
+        anyhow::bail!(
+            "Invalid compression level {lvl}: expected {MIN_ZSTD_LEVEL}..={MAX_ZSTD_LEVEL}"
+        );
+    }
+    if let Some(t) = threads
+        && (t == 0 || t > MAX_ARCHIVE_THREADS)
+    {
+        anyhow::bail!("Invalid archive threads {t}: expected 1..={MAX_ARCHIVE_THREADS}");
+    }
+    Ok(())
+}
 
 /// Supported archive output formats inferred from output path extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +63,7 @@ pub struct ArchiveConfig {
 /// Create an archive at `output` from `source` according to `cfg` and the detected [`ArchiveFormat`].
 pub fn create_archive(source: &Path, output: &Path, cfg: &ArchiveConfig) -> Result<()> {
     let format = ArchiveFormat::from_path(output)?;
+    validate_archive_options(cfg.level, cfg.threads)?;
     if !source.exists() {
         anyhow::bail!("Archive source not found: {}", source.display());
     }
@@ -106,9 +129,15 @@ fn create_tar_zst(source: &Path, output: &Path, cfg: &ArchiveConfig) -> Result<(
         let mut encoder = zstd::Encoder::new(temp.file_mut(), level)
             .context("Failed to initialize zstd encoder")?;
         encoder
+            .include_checksum(true)
+            .context("Failed to enable zstd frame checksum")?;
+        encoder
             .multithread(threads)
             .context("Failed to configure zstd multithreading")?;
         let mut builder = tar::Builder::new(encoder);
+        // Never dereference symlinks by default: prevents exfiltrating external host files
+        // and avoids infinite recursion on circular symlinks.
+        builder.follow_symlinks(false);
 
         let base_name = source
             .file_name()
@@ -143,8 +172,13 @@ fn verify_tar_zst(path: &Path) -> Result<()> {
     let decoder = zstd::Decoder::new(file)?;
     let mut archive = tar::Archive::new(decoder);
     for entry in archive.entries()? {
-        entry?;
+        let mut entry = entry?;
+        io::copy(&mut entry, &mut io::sink())?;
     }
+    // Drain the remaining zstd stream past the tar end-of-archive blocks so the
+    // zstd frame trailer and content checksum are completely verified.
+    let mut decoder = archive.into_inner();
+    io::copy(&mut decoder, &mut io::sink())?;
     Ok(())
 }
 
@@ -215,6 +249,64 @@ mod tests {
         let single_out = base.join("single.tar.zst");
         create_archive(&src_dir.join("a.txt"), &single_out, &cfg).unwrap();
         assert!(verify_tar_zst(&single_out).is_ok());
+
+        // Trailing garbage after a valid zstd frame must fail verification
+        let mut corrupted_tail = fs::read(&single_out).unwrap();
+        corrupted_tail.extend_from_slice(b"corrupt-trailing-zstd-frame");
+        fs::write(&single_out, &corrupted_tail).unwrap();
+        assert!(verify_tar_zst(&single_out).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_archive_options_enforces_bounds() {
+        assert!(validate_archive_options(None, None).is_ok());
+        assert!(validate_archive_options(Some(-7), Some(1)).is_ok());
+        assert!(validate_archive_options(Some(22), Some(16)).is_ok());
+
+        assert!(validate_archive_options(Some(-8), None).is_err());
+        assert!(validate_archive_options(Some(23), None).is_err());
+        assert!(validate_archive_options(None, Some(0)).is_err());
+        assert!(validate_archive_options(None, Some(257)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_zst_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("spider_common_symlink_{}", Uuid::new_v4().simple()));
+        let outside = base.join("outside_secret.txt");
+        let src_dir = base.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(&outside, b"TOP_SECRET_HOST_FILE").unwrap();
+        fs::write(src_dir.join("normal.txt"), b"ok").unwrap();
+        symlink(&outside, src_dir.join("link.txt")).unwrap();
+        // Also add a circular symlink to verify no infinite recursion
+        symlink(&src_dir, src_dir.join("loop")).unwrap();
+
+        let archive_path = base.join("out.tar.zst");
+        create_archive(&src_dir, &archive_path, &ArchiveConfig::default()).unwrap();
+
+        let file = File::open(&archive_path).unwrap();
+        let decoder = zstd::Decoder::new(file).unwrap();
+        let mut archive = tar::Archive::new(decoder);
+        let mut saw_symlink = false;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.header().entry_type().is_symlink() {
+                saw_symlink = true;
+                let mut body = Vec::new();
+                io::Read::read_to_end(&mut entry, &mut body).unwrap();
+                assert!(
+                    body.is_empty(),
+                    "symlink entry must not embed target contents"
+                );
+            }
+        }
+        assert!(saw_symlink);
 
         let _ = fs::remove_dir_all(&base);
     }

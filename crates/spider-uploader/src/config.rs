@@ -1,6 +1,8 @@
 use std::fmt;
 
 use serde::Deserialize;
+use spider_common::fs::{normalize_opt_secret, normalize_opt_trimmed};
+use zeroize::Zeroize;
 
 use crate::error::{Result, UploadError, redacted_opt};
 
@@ -126,13 +128,19 @@ impl UploadersConfig {
 }
 
 #[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct BaiduUploaderConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub app_key: Option<String>,
+    #[serde(default)]
     pub app_secret: Option<String>,
+    #[serde(default)]
     pub config_path: Option<String>,
+    #[serde(default)]
     pub archive_upload_path: Option<String>,
+    #[serde(default)]
     pub files_upload_path: Option<String>,
 }
 
@@ -149,16 +157,33 @@ impl fmt::Debug for BaiduUploaderConfig {
     }
 }
 
+impl Drop for BaiduUploaderConfig {
+    fn drop(&mut self) {
+        if let Some(k) = self.app_key.as_mut() {
+            k.zeroize();
+        }
+        if let Some(s) = self.app_secret.as_mut() {
+            s.zeroize();
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct Cloud189UploaderConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub config_path: Option<String>,
+    #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
     pub password: Option<String>,
-    #[serde(alias = "qr_login")]
+    #[serde(default, alias = "qr_login")]
     pub use_qr: bool,
+    #[serde(default)]
     pub archive_upload_path: Option<String>,
+    #[serde(default)]
     pub files_upload_path: Option<String>,
 }
 
@@ -176,20 +201,11 @@ impl fmt::Debug for Cloud189UploaderConfig {
     }
 }
 
-fn normalize_opt_trimmed(slot: &mut Option<String>) {
-    if let Some(val) = slot {
-        let trimmed = val.trim();
-        if trimmed.is_empty() {
-            *slot = None;
-        } else if trimmed.len() != val.len() {
-            *val = trimmed.to_string();
+impl Drop for Cloud189UploaderConfig {
+    fn drop(&mut self) {
+        if let Some(pw) = self.password.as_mut() {
+            pw.zeroize();
         }
-    }
-}
-
-fn normalize_opt_secret(slot: &mut Option<String>) {
-    if slot.as_ref().is_some_and(|s| s.trim().is_empty()) {
-        *slot = None;
     }
 }
 
@@ -311,17 +327,9 @@ mod tests {
 
     #[test]
     fn env_fallbacks_populate_missing_credentials() {
-        let mut cfg = UploadersConfig {
-            baidu: BaiduUploaderConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            cloud189: Cloud189UploaderConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut cfg = UploadersConfig::default();
+        cfg.baidu.enabled = true;
+        cfg.cloud189.enabled = true;
 
         let env_map = HashMap::from([
             ("BAIDU_APP_KEY", "env-key"),
@@ -340,13 +348,8 @@ mod tests {
 
     #[test]
     fn cloud189_use_qr_env_fallback_and_validation() {
-        let mut cfg = UploadersConfig {
-            cloud189: Cloud189UploaderConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut cfg = UploadersConfig::default();
+        cfg.cloud189.enabled = true;
 
         // Missing credentials and use_qr = false -> fails
         let err = cfg.resolve_and_validate_with(|_| None).unwrap_err();
@@ -360,22 +363,14 @@ mod tests {
 
     #[test]
     fn env_overrides_non_empty_toml_and_blank_or_unset_env_falls_back_to_toml() {
-        let mut cfg = UploadersConfig {
-            baidu: BaiduUploaderConfig {
-                enabled: true,
-                app_key: Some("toml-key".to_string()),
-                app_secret: Some("toml-secret".to_string()),
-                ..Default::default()
-            },
-            cloud189: Cloud189UploaderConfig {
-                enabled: true,
-                username: Some("toml-user".to_string()),
-                password: Some("toml-pass".to_string()),
-                use_qr: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut cfg = UploadersConfig::default();
+        cfg.baidu.enabled = true;
+        cfg.baidu.app_key = Some("toml-key".to_string());
+        cfg.baidu.app_secret = Some("toml-secret".to_string());
+        cfg.cloud189.enabled = true;
+        cfg.cloud189.username = Some("toml-user".to_string());
+        cfg.cloud189.password = Some("toml-pass".to_string());
+        cfg.cloud189.use_qr = true;
 
         let env_map = HashMap::from([
             ("BAIDU_APP_KEY", " env-key "),
@@ -397,15 +392,10 @@ mod tests {
         assert!(!cfg.cloud189.use_qr);
 
         // Unset env falls back to TOML
-        let mut fallback_cfg = UploadersConfig {
-            baidu: BaiduUploaderConfig {
-                enabled: true,
-                app_key: Some("toml-key".to_string()),
-                app_secret: Some("toml-secret".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut fallback_cfg = UploadersConfig::default();
+        fallback_cfg.baidu.enabled = true;
+        fallback_cfg.baidu.app_key = Some("toml-key".to_string());
+        fallback_cfg.baidu.app_secret = Some("toml-secret".to_string());
         fallback_cfg.resolve_and_validate_with(|_| None).unwrap();
         assert_eq!(fallback_cfg.baidu.app_key.as_deref(), Some("toml-key"));
         assert_eq!(

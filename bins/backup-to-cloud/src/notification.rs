@@ -1,5 +1,8 @@
 use anyhow::Result;
-use spider_notify::{NotificationDispatcher, NotificationPayload, escape_html, render_email_shell};
+use spider_notify::{
+    NotificationDispatcher, NotificationPayload, escape_html, escape_markdown_cell,
+    render_email_shell,
+};
 use spider_uploader::UploadAttempt;
 use tracing::warn;
 
@@ -151,15 +154,15 @@ fn pushgo_backup_markdown(report: &BackupReport<'_>) -> String {
     let mut body = format!(
         "> {}\n\n- **服务器**: {}\n- **状态**: {}\n\n## 备份任务\n\n| 任务 | 目标路径 | 结果 |\n| --- | --- | --- |\n",
         report.headline(),
-        report.server_location,
+        escape_markdown_cell(report.server_location),
         status
     );
     for outcome in report.outcomes {
         body.push_str(&format!(
             "| {} | {} | {} |\n",
-            outcome.archive_name,
-            outcome.remote_dir,
-            outcome_summary(outcome)
+            escape_markdown_cell(&outcome.archive_name),
+            escape_markdown_cell(&outcome.remote_dir),
+            escape_markdown_cell(&outcome_summary(outcome))
         ));
     }
     body
@@ -240,7 +243,7 @@ mod tests {
             stage_error: None,
             attempts: vec![
                 UploadAttempt::success("BaiduPan"),
-                UploadAttempt::failure("Cloud189", "timeout"),
+                UploadAttempt::failure("Cloud189", "timeout | line1\nline2"),
             ],
         }];
         let report = BackupReport {
@@ -253,9 +256,10 @@ mod tests {
         let text = chanify_backup_message(&report);
         assert!(text.contains("❌ 20260611备份失败"));
         assert!(text.contains("BaiduPan: 成功"));
-        assert!(text.contains("Cloud189: 失败 (timeout)"));
+        assert!(text.contains("Cloud189: 失败 (timeout | line1\nline2)"));
 
         let md = pushgo_backup_markdown(&report);
         assert!(md.contains("| app | /apps/backups/20260611 |"));
+        assert!(md.contains("timeout \\| line1 line2"));
     }
 }

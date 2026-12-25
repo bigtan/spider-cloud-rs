@@ -11,6 +11,44 @@ pub const BAIDU_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const CLOUD189_SLICE_SIZE: usize = 10 * 1024 * 1024;
 const STREAM_BUF_SIZE: usize = 256 * 1024;
 
+/// Declarative digest requirements advertised by an [`crate::Uploader`] implementation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DigestRequirements {
+    pub full_md5: bool,
+    pub baidu_chunks: bool,
+    pub cloud189_slices: bool,
+}
+
+impl DigestRequirements {
+    pub const NONE: Self = Self {
+        full_md5: false,
+        baidu_chunks: false,
+        cloud189_slices: false,
+    };
+    pub const BAIDU: Self = Self {
+        full_md5: true,
+        baidu_chunks: true,
+        cloud189_slices: false,
+    };
+    pub const CLOUD189: Self = Self {
+        full_md5: true,
+        baidu_chunks: false,
+        cloud189_slices: true,
+    };
+
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            full_md5: self.full_md5 || other.full_md5,
+            baidu_chunks: self.baidu_chunks || other.baidu_chunks,
+            cloud189_slices: self.cloud189_slices || other.cloud189_slices,
+        }
+    }
+
+    pub const fn needs_any(self) -> bool {
+        self.full_md5 || self.baidu_chunks || self.cloud189_slices
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartSpec {
     pub index: usize,
@@ -35,6 +73,18 @@ pub fn compute_file_digests(
     need_baidu: bool,
     need_cloud189: bool,
 ) -> Result<FileDigests> {
+    compute_file_digests_for(
+        path,
+        DigestRequirements {
+            full_md5: true,
+            baidu_chunks: need_baidu,
+            cloud189_slices: need_cloud189,
+        },
+    )
+}
+
+/// Compute only the digests specified by `reqs` in at most one streaming pass over `path`.
+pub fn compute_file_digests_for(path: &Path, reqs: DigestRequirements) -> Result<FileDigests> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -43,14 +93,42 @@ pub fn compute_file_digests(
             path.display()
         )));
     }
-    compute_digests_from_reader(&mut file, need_baidu, need_cloud189)
+    if !reqs.needs_any() {
+        return Ok(FileDigests {
+            file_size: meta.len(),
+            full_md5_hex: String::new(),
+            baidu_block_md5s: Vec::new(),
+            cloud189_slice_md5: String::new(),
+            cloud189_parts: Vec::new(),
+        });
+    }
+    compute_digests_from_reader_with_reqs(&mut file, reqs)
 }
 
+#[cfg(test)]
 pub(crate) fn compute_digests_from_reader(
     reader: &mut impl Read,
     need_baidu: bool,
     need_cloud189: bool,
 ) -> Result<FileDigests> {
+    compute_digests_from_reader_with_reqs(
+        reader,
+        DigestRequirements {
+            full_md5: true,
+            baidu_chunks: need_baidu,
+            cloud189_slices: need_cloud189,
+        },
+    )
+}
+
+pub(crate) fn compute_digests_from_reader_with_reqs(
+    reader: &mut impl Read,
+    reqs: DigestRequirements,
+) -> Result<FileDigests> {
+    let need_full = reqs.full_md5 || reqs.cloud189_slices;
+    let need_baidu = reqs.baidu_chunks;
+    let need_cloud189 = reqs.cloud189_slices;
+
     let mut buf = vec![0u8; STREAM_BUF_SIZE];
     let mut file_size: u64 = 0;
 
@@ -78,7 +156,9 @@ pub(crate) fn compute_digests_from_reader(
 
         let chunk = &buf[..n];
         file_size += n as u64;
-        full_ctx.consume(chunk);
+        if need_full {
+            full_ctx.consume(chunk);
+        }
 
         if need_baidu {
             let mut pos = 0;
@@ -140,7 +220,11 @@ pub(crate) fn compute_digests_from_reader(
         });
     }
 
-    let full_md5_hex = format!("{:x}", full_ctx.finalize());
+    let full_md5_hex = if need_full {
+        format!("{:x}", full_ctx.finalize())
+    } else {
+        String::new()
+    };
     let cloud189_slice_md5 = if !need_cloud189 {
         String::new()
     } else if cloud189_parts.len() > 1 {

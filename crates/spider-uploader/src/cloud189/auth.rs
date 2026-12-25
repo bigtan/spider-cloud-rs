@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Instant;
@@ -6,10 +7,11 @@ use std::time::Instant;
 use chrono::Local;
 use reqwest::blocking::Response;
 use serde::de::DeserializeOwned;
-use spider_common::fs::write_private_atomic;
+use spider_common::fs::{FileLockGuard, write_private_atomic};
 use tracing::{info, warn};
 use url::Url;
 use urlencoding::decode as url_decode;
+use zeroize::Zeroizing;
 
 use super::Cloud189Client;
 use super::crypto::{
@@ -54,8 +56,10 @@ pub(super) fn load_config(path: &Path) -> Result<Cloud189Config> {
 }
 
 pub(super) fn save_config(config: &Cloud189Config) -> Result<()> {
-    let data = serde_json::to_vec_pretty(config)
-        .map_err(|e| UploadError::Protocol(format!("serialize Cloud189 config: {e}")))?;
+    let data = Zeroizing::new(
+        serde_json::to_vec_pretty(config)
+            .map_err(|e| UploadError::Protocol(format!("serialize Cloud189 config: {e}")))?,
+    );
     write_private_atomic(&config.path, &data)?;
     Ok(())
 }
@@ -138,6 +142,12 @@ impl Cloud189Client {
     }
 
     pub(super) fn try_refresh_session(&mut self) -> Result<bool> {
+        let _lock = if !self.config.path.as_os_str().is_empty() {
+            Some(FileLockGuard::acquire_sidecar(&self.config.path)?)
+        } else {
+            None
+        };
+
         let Some(session) = self.config.session.clone() else {
             return Ok(false);
         };
@@ -275,6 +285,13 @@ impl Cloud189Client {
     }
 
     pub(super) fn login_qr(&mut self) -> Result<()> {
+        if !self.endpoints.allow_loopback_http && !std::io::stdin().is_terminal() {
+            return Err(UploadError::AuthExpired(
+                "Cloud189 QR login required, but standard input is not an interactive terminal"
+                    .to_string(),
+            ));
+        }
+
         let params = vec![
             ("appId".to_string(), APP_ID.to_string()),
             ("clientType".to_string(), "10020".to_string()),

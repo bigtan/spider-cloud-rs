@@ -1,5 +1,8 @@
 use anyhow::Result;
-use spider_notify::{NotificationDispatcher, NotificationPayload, escape_html, render_email_shell};
+use spider_notify::{
+    NotificationDispatcher, NotificationPayload, escape_html, escape_markdown_cell,
+    render_email_shell,
+};
 use spider_uploader::{UploadAttempt, UploadResult};
 use tracing::warn;
 
@@ -150,14 +153,14 @@ fn pushgo_upload_markdown(report: &UploadReport<'_>) -> String {
     let mut body = format!(
         "> {}\n\n- **服务器**: {}\n- **状态**: {}\n\n## 上传结果\n\n| 服务 | 状态 |\n| --- | --- |\n",
         report.headline(),
-        report.server_location,
+        escape_markdown_cell(report.server_location),
         status
     );
     for attempt in report.attempts {
         body.push_str(&format!(
             "| {} | {} |\n",
-            attempt.name,
-            attempt_status(attempt)
+            escape_markdown_cell(&attempt.name),
+            escape_markdown_cell(&attempt_status(attempt))
         ));
     }
     body

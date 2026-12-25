@@ -2,9 +2,10 @@ use crate::Result;
 use anyhow::Context;
 use lettre::message::Mailbox;
 use serde::Deserialize;
+use spider_common::fs::{normalize_opt_trimmed, validate_https_or_loopback_url};
 use std::env;
 use std::fmt;
-use url::Url;
+use zeroize::Zeroize;
 
 /// Aggregated notification channel settings.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -17,10 +18,13 @@ pub struct NotifierConfig {
 
 /// Chanify webhook configuration.
 #[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct ChanifyConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
     pub token: Option<String>,
 }
 
@@ -34,15 +38,29 @@ impl fmt::Debug for ChanifyConfig {
     }
 }
 
+impl Drop for ChanifyConfig {
+    fn drop(&mut self) {
+        if let Some(tok) = self.token.as_mut() {
+            tok.zeroize();
+        }
+    }
+}
+
 /// SMTP email notification configuration.
 #[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct EmailConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub sender: Option<String>,
+    #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
     pub recipient: Option<String>,
+    #[serde(default)]
     pub smtp_host: Option<String>,
+    #[serde(default)]
     pub smtp_port: Option<u16>,
 }
 
@@ -59,17 +77,33 @@ impl fmt::Debug for EmailConfig {
     }
 }
 
+impl Drop for EmailConfig {
+    fn drop(&mut self) {
+        if let Some(pw) = self.password.as_mut() {
+            pw.zeroize();
+        }
+    }
+}
+
 /// Pushgo encrypted push notification configuration.
 #[derive(Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 pub struct PushgoConfig {
+    #[serde(default)]
     pub enabled: bool,
+    #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
     pub api_token: Option<String>,
+    #[serde(default)]
     pub hex_key: Option<String>,
+    #[serde(default)]
     pub channel_id: Option<String>,
+    #[serde(default)]
     pub password: Option<String>,
+    #[serde(default)]
     pub icon: Option<String>,
+    #[serde(default)]
     pub image: Option<String>,
 }
 
@@ -85,6 +119,20 @@ impl fmt::Debug for PushgoConfig {
             .field("icon", &self.icon)
             .field("image", &self.image)
             .finish()
+    }
+}
+
+impl Drop for PushgoConfig {
+    fn drop(&mut self) {
+        if let Some(tok) = self.api_token.as_mut() {
+            tok.zeroize();
+        }
+        if let Some(key) = self.hex_key.as_mut() {
+            key.zeroize();
+        }
+        if let Some(pw) = self.password.as_mut() {
+            pw.zeroize();
+        }
     }
 }
 
@@ -116,7 +164,7 @@ impl NotifierConfig {
             &mut self.pushgo.icon,
             &mut self.pushgo.image,
         ] {
-            normalize_opt(opt);
+            normalize_opt_trimmed(opt);
         }
 
         fill_from_env(&mut self.chanify.url, "CHANIFY_URL", &mut env_lookup);
@@ -134,6 +182,18 @@ impl NotifierConfig {
             "EMAIL_SMTP_HOST",
             &mut env_lookup,
         );
+        if let Some(raw_port) = env_lookup("EMAIL_SMTP_PORT") {
+            let trimmed = raw_port.trim();
+            if !trimmed.is_empty() {
+                let port: u16 = trimmed.parse().with_context(|| {
+                    format!("Invalid EMAIL_SMTP_PORT '{trimmed}': expected 1..=65535")
+                })?;
+                if port == 0 {
+                    anyhow::bail!("EMAIL_SMTP_PORT must be greater than 0");
+                }
+                self.email.smtp_port = Some(port);
+            }
+        }
 
         fill_from_env(&mut self.pushgo.url, "PUSHGO_URL", &mut env_lookup);
         fill_from_env(
@@ -230,42 +290,7 @@ impl NotifierConfig {
 }
 
 pub(crate) fn validate_notify_url(raw: &str, field_name: &str) -> Result<()> {
-    let parsed = Url::parse(raw.trim()).with_context(|| format!("Invalid URL for {field_name}"))?;
-
-    match parsed.scheme() {
-        "https" => {
-            if parsed.host_str().is_none() {
-                anyhow::bail!("{field_name} must include a host");
-            }
-            Ok(())
-        }
-        "http" => {
-            if matches!(
-                parsed.host_str(),
-                Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
-            ) {
-                Ok(())
-            } else {
-                anyhow::bail!(
-                    "{field_name} must use https:// (insecure http:// is only allowed for localhost / 127.0.0.1)"
-                );
-            }
-        }
-        other => {
-            anyhow::bail!("{field_name} has unsupported scheme '{other}': expected https://")
-        }
-    }
-}
-
-fn normalize_opt(opt: &mut Option<String>) {
-    if let Some(value) = opt {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            *opt = None;
-        } else if trimmed.len() != value.len() {
-            *opt = Some(trimmed.to_string());
-        }
-    }
+    validate_https_or_loopback_url(raw, field_name)
 }
 
 fn fill_from_env(
@@ -585,5 +610,27 @@ mod tests {
             Some("https://toml-chanify.example.com/v1/sender/")
         );
         assert_eq!(cfg.chanify.token.as_deref(), Some("toml-tok"));
+
+        // Verify EMAIL_SMTP_PORT override and validation
+        let mut email_cfg = NotifierConfig {
+            email: EmailConfig {
+                enabled: true,
+                sender: Some("from@example.com".to_string()),
+                password: Some("pw".to_string()),
+                recipient: Some("to@example.com".to_string()),
+                smtp_host: Some("smtp.example.com".to_string()),
+                smtp_port: Some(465),
+            },
+            ..Default::default()
+        };
+        email_cfg
+            .resolve_with_env(|k| (k == "EMAIL_SMTP_PORT").then(|| "587".to_string()))
+            .unwrap();
+        assert_eq!(email_cfg.email.smtp_port, Some(587));
+        assert!(
+            email_cfg
+                .resolve_with_env(|k| (k == "EMAIL_SMTP_PORT").then(|| "0".to_string()))
+                .is_err()
+        );
     }
 }

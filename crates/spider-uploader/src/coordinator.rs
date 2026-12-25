@@ -5,7 +5,7 @@ use tracing::info;
 use crate::baidu::BaiduPanUploader;
 use crate::cloud189::Cloud189Uploader;
 use crate::config::{MAX_CONCURRENT_CHUNKS, MIN_CONCURRENT_CHUNKS, UploadersConfig};
-use crate::digest::{FileDigests, compute_file_digests};
+use crate::digest::{DigestRequirements, FileDigests, compute_file_digests_for};
 use crate::error::{Result, UploadError};
 
 pub trait Uploader: Send {
@@ -19,6 +19,14 @@ pub trait Uploader: Send {
         false
     }
 
+    fn digest_requirements(&self) -> DigestRequirements {
+        DigestRequirements {
+            full_md5: self.needs_baidu_digests() || self.needs_cloud189_digests(),
+            baidu_chunks: self.needs_baidu_digests(),
+            cloud189_slices: self.needs_cloud189_digests(),
+        }
+    }
+
     fn upload_with_digests(
         &mut self,
         file_path: &Path,
@@ -27,11 +35,7 @@ pub trait Uploader: Send {
     ) -> Result<()>;
 
     fn upload(&mut self, file_path: &Path, dest_path: &str) -> Result<()> {
-        let digests = compute_file_digests(
-            file_path,
-            self.needs_baidu_digests(),
-            self.needs_cloud189_digests(),
-        )?;
+        let digests = compute_file_digests_for(file_path, self.digest_requirements())?;
         self.upload_with_digests(file_path, dest_path, &digests)
     }
 }
@@ -221,11 +225,55 @@ impl UploadCoordinator {
         self.uploaders.iter().map(|u| u.name()).collect()
     }
 
+    /// Return the combined [`DigestRequirements`] across all configured uploaders.
+    pub fn digest_requirements(&self) -> DigestRequirements {
+        self.uploaders
+            .iter()
+            .fold(DigestRequirements::NONE, |acc, u| {
+                acc.merge(u.digest_requirements())
+            })
+    }
+
     /// Compute required file digests once, then upload `local_path` across all
     /// matching providers concurrently using `std::thread::scope`.
     pub fn upload_to_dest(
         &mut self,
         local_path: &Path,
+        dest_for_provider: impl Fn(&str) -> Option<String> + Sync,
+    ) -> Result<UploadResult> {
+        if self.uploaders.is_empty() {
+            return Ok(UploadResult::skipped(
+                UploadSkippedReason::NoUploadersConfigured,
+            ));
+        }
+
+        let reqs = self
+            .uploaders
+            .iter()
+            .filter(|u| dest_for_provider(u.name()).is_some())
+            .fold(DigestRequirements::NONE, |acc, u| {
+                acc.merge(u.digest_requirements())
+            });
+        if !self
+            .uploaders
+            .iter()
+            .any(|u| dest_for_provider(u.name()).is_some())
+        {
+            return Ok(UploadResult::skipped(
+                UploadSkippedReason::NoDestinationConfigured,
+            ));
+        }
+
+        let digests = compute_file_digests_for(local_path, reqs)?;
+        self.upload_with_digests_to_dest(local_path, &digests, dest_for_provider)
+    }
+
+    /// Upload `local_path` using caller-supplied precomputed [`FileDigests`] across all
+    /// matching providers concurrently using `std::thread::scope`.
+    pub fn upload_with_digests_to_dest(
+        &mut self,
+        local_path: &Path,
+        digests: &FileDigests,
         dest_for_provider: impl Fn(&str) -> Option<String> + Sync,
     ) -> Result<UploadResult> {
         if self.uploaders.is_empty() {
@@ -247,18 +295,13 @@ impl UploadCoordinator {
             ));
         }
 
-        let need_baidu = targets.iter().any(|(u, _)| u.needs_baidu_digests());
-        let need_cloud189 = targets.iter().any(|(u, _)| u.needs_cloud189_digests());
-        let digests = compute_file_digests(local_path, need_baidu, need_cloud189)?;
-        let digests_ref = &digests;
-
         let attempts = std::thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .into_iter()
                 .map(|(uploader, dest)| {
                     scope.spawn(move || {
                         let name = uploader.name().to_string();
-                        match uploader.upload_with_digests(local_path, &dest, digests_ref) {
+                        match uploader.upload_with_digests(local_path, &dest, digests) {
                             Ok(()) => UploadAttempt::success(name),
                             Err(err) => UploadAttempt::failure(name, err.to_string()),
                         }
@@ -287,7 +330,6 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::config::{BaiduUploaderConfig, Cloud189UploaderConfig};
 
     struct MockUploader {
         name: &'static str,
@@ -338,20 +380,12 @@ mod tests {
 
     #[test]
     fn from_config_dry_run_constructs_uploaders_without_network() {
-        let cfg = UploadersConfig {
-            max_concurrent_chunks: 4,
-            baidu: BaiduUploaderConfig {
-                enabled: true,
-                app_key: Some("k".into()),
-                app_secret: Some("s".into()),
-                ..Default::default()
-            },
-            cloud189: Cloud189UploaderConfig {
-                enabled: true,
-                use_qr: true,
-                ..Default::default()
-            },
-        };
+        let mut cfg = UploadersConfig::default();
+        cfg.baidu.enabled = true;
+        cfg.baidu.app_key = Some("k".into());
+        cfg.baidu.app_secret = Some("s".into());
+        cfg.cloud189.enabled = true;
+        cfg.cloud189.use_qr = true;
 
         let mut coord = UploadCoordinator::from_config(&cfg, true).unwrap();
         assert!(coord.has_uploaders());

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
-use spider_common::fs::{parse_normalized_date, validate_safe_name};
+use spider_common::archive::validate_archive_options;
+use spider_common::fs::{normalize_opt_secret, parse_normalized_date, validate_safe_name};
 use spider_common::template::TemplateContext;
 use spider_notify::config::NotifierConfig;
 use spider_uploader::config::UploadersConfig;
@@ -72,7 +73,7 @@ impl Config {
     }
 
     pub fn finalize(&mut self) -> Result<()> {
-        normalize_opt_string(&mut self.custom_date);
+        normalize_opt_secret(&mut self.custom_date);
         if self.server_location.trim().is_empty() {
             self.server_location = default_server_location();
         }
@@ -94,10 +95,10 @@ impl Config {
         }
 
         for item in &mut self.backups {
-            normalize_opt_string(&mut item.source_dir);
-            normalize_opt_string(&mut item.source_path);
-            normalize_opt_string(&mut item.command);
-            normalize_opt_string(&mut item.command_workdir);
+            normalize_opt_secret(&mut item.source_dir);
+            normalize_opt_secret(&mut item.source_path);
+            normalize_opt_secret(&mut item.command);
+            normalize_opt_secret(&mut item.command_workdir);
         }
 
         Ok(())
@@ -110,12 +111,34 @@ impl Config {
             self.date = parsed_date.format("%Y%m%d").to_string();
         }
 
+        validate_archive_options(Some(self.compression_level), self.threads)?;
+        if self
+            .server_location
+            .chars()
+            .any(|c| c.is_control() || c == '\0')
+        {
+            anyhow::bail!("server_location cannot contain control characters");
+        }
+
         if self.backups.is_empty() {
             anyhow::bail!("No backups configured");
         }
 
+        const SHELL_UNSAFE: &[char] = &['`', '$', ';', '&', '|', '<', '>', '"', '\''];
         for item in &self.backups {
             validate_safe_name(&item.archive_name, "archive_name")?;
+            if let Some(cmd) = item.command.as_deref()
+                && cmd.contains("{server_location}")
+                && let Some(bad) = self
+                    .server_location
+                    .chars()
+                    .find(|c| SHELL_UNSAFE.contains(c))
+            {
+                anyhow::bail!(
+                    "server_location contains shell metacharacter '{bad}' while referenced in backup '{}' command; use SPIDER_SERVER_LOCATION env var instead",
+                    item.archive_name
+                );
+            }
             let has_source = item
                 .source_path
                 .as_deref()
@@ -142,12 +165,6 @@ impl Config {
     }
 }
 
-fn normalize_opt_string(opt: &mut Option<String>) {
-    if opt.as_ref().is_some_and(|s| s.trim().is_empty()) {
-        *opt = None;
-    }
-}
-
 fn deserialize_work_dir<'de, D>(deserializer: D) -> std::result::Result<PathBuf, D::Error>
 where
     D: Deserializer<'de>,
@@ -164,7 +181,7 @@ fn default_server_location() -> String {
 }
 
 fn default_work_dir() -> PathBuf {
-    env::temp_dir()
+    env::temp_dir().join("spider-cloud-backups")
 }
 
 fn default_compression_level() -> i32 {
@@ -199,9 +216,37 @@ mod tests {
         config.validate().unwrap();
 
         assert_eq!(config.server_location, "Backup Server");
-        assert_eq!(config.work_dir, env::temp_dir());
+        assert_eq!(
+            config.work_dir,
+            env::temp_dir().join("spider-cloud-backups")
+        );
         assert_eq!(config.compression_level, 6);
         assert_eq!(config.date, Local::now().format("%Y%m%d").to_string());
+
+        // Out-of-range zstd compression level must fail validate() even in dry-run
+        let mut bad_lvl =
+            Config::from_toml_str(&base_toml("compression_level = 99"), None).unwrap();
+        assert!(bad_lvl.validate().is_err());
+
+        // Shell metacharacters in server_location when interpolated into command must be rejected
+        let mut unsafe_cmd = Config::from_toml_str(
+            r#"
+            server_location = "Prod; rm -rf /"
+            [uploader.baidu]
+            enabled = true
+            app_key = "k"
+            app_secret = "s"
+
+            [[backups]]
+            archive_name = "app"
+            command = "echo {server_location}"
+            source_dir = "/var/www/app"
+            remote_dir = "/apps/backups"
+            "#,
+            None,
+        )
+        .unwrap();
+        assert!(unsafe_cmd.validate().is_err());
     }
 
     #[test]

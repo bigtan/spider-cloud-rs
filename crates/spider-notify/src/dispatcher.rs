@@ -4,6 +4,7 @@ use crate::email::EmailNotifier;
 use crate::pushgo::PushgoNotifier;
 use crate::{Notifier, Result};
 use anyhow::Context;
+use std::fmt;
 use tracing::warn;
 
 /// Multi-format notification message delivered across all configured channels.
@@ -41,20 +42,33 @@ impl NotifyAttempt {
     }
 }
 
-/// Concurrent dispatcher over configured Chanify, Email, and Pushgo notifiers.
-#[derive(Debug)]
+/// Concurrent polymorphic dispatcher over configured [`Notifier`] channels.
 pub struct NotificationDispatcher {
-    chanify: Option<ChanifyNotifier>,
-    email: Option<EmailNotifier>,
-    pushgo: Option<PushgoNotifier>,
+    channels: Vec<Box<dyn Notifier>>,
+}
+
+impl fmt::Debug for NotificationDispatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> = self.channels.iter().map(|c| c.name()).collect();
+        f.debug_struct("NotificationDispatcher")
+            .field("channels", &names)
+            .finish()
+    }
 }
 
 impl NotificationDispatcher {
+    /// Construct a [`NotificationDispatcher`] from an explicit list of [`Notifier`] channels.
+    pub fn new(channels: Vec<Box<dyn Notifier>>) -> Self {
+        Self { channels }
+    }
+
     /// Construct a [`NotificationDispatcher`] from validated [`NotifierConfig`].
     pub fn from_config(cfg: &NotifierConfig) -> Result<Self> {
         cfg.validate()?;
 
-        let chanify = if cfg.chanify.enabled {
+        let mut channels: Vec<Box<dyn Notifier>> = Vec::new();
+
+        if cfg.chanify.enabled {
             let url = cfg
                 .chanify
                 .url
@@ -65,12 +79,10 @@ impl NotificationDispatcher {
                 .token
                 .clone()
                 .context("Chanify enabled without token")?;
-            Some(ChanifyNotifier::new(url, token)?)
-        } else {
-            None
-        };
+            channels.push(Box::new(ChanifyNotifier::new(url, token)?));
+        }
 
-        let email = if cfg.email.enabled {
+        if cfg.email.enabled {
             let sender = cfg
                 .email
                 .sender
@@ -92,14 +104,12 @@ impl NotificationDispatcher {
                 .clone()
                 .unwrap_or_else(|| "smtp.qq.com".to_string());
             let smtp_port = cfg.email.smtp_port.unwrap_or(465);
-            Some(EmailNotifier::with_smtp(
+            channels.push(Box::new(EmailNotifier::with_smtp(
                 sender, password, recipient, smtp_host, smtp_port,
-            ))
-        } else {
-            None
-        };
+            )));
+        }
 
-        let pushgo = if cfg.pushgo.enabled {
+        if cfg.pushgo.enabled {
             let url = cfg
                 .pushgo
                 .url
@@ -125,7 +135,7 @@ impl NotificationDispatcher {
                 .password
                 .clone()
                 .context("Pushgo enabled without password")?;
-            Some(PushgoNotifier::new(
+            channels.push(Box::new(PushgoNotifier::new(
                 url,
                 api_token,
                 hex_key,
@@ -133,75 +143,41 @@ impl NotificationDispatcher {
                 password,
                 cfg.pushgo.icon.clone(),
                 cfg.pushgo.image.clone(),
-            )?)
-        } else {
-            None
-        };
+            )?));
+        }
 
-        Ok(Self {
-            chanify,
-            email,
-            pushgo,
-        })
+        Ok(Self { channels })
     }
 
     /// Return `true` if at least one notification channel is enabled.
     pub fn has_channels(&self) -> bool {
-        self.chanify.is_some() || self.email.is_some() || self.pushgo.is_some()
+        !self.channels.is_empty()
     }
 
     /// Deliver `payload` concurrently across all enabled channels via `std::thread::scope`.
     pub fn dispatch(&self, payload: &NotificationPayload) -> Vec<NotifyAttempt> {
-        if !self.has_channels() {
+        if self.channels.is_empty() {
             return Vec::new();
         }
 
         std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-
-            if let Some(chanify) = &self.chanify {
-                handles.push(scope.spawn(move || {
-                    match chanify.send(&payload.subject, &payload.plain_text) {
-                        Ok(()) => NotifyAttempt::success(chanify.name()),
-                        Err(err) => {
-                            warn!("Chanify notification failed: {err:#}");
-                            NotifyAttempt::failure(chanify.name(), format!("{err:#}"))
+            let handles: Vec<_> = self
+                .channels
+                .iter()
+                .map(|channel| {
+                    let channel = channel.as_ref();
+                    scope.spawn(move || {
+                        let name = channel.name().to_string();
+                        match channel.send_payload(payload) {
+                            Ok(()) => NotifyAttempt::success(name),
+                            Err(err) => {
+                                warn!("{name} notification failed: {err:#}");
+                                NotifyAttempt::failure(name, format!("{err:#}"))
+                            }
                         }
-                    }
-                }));
-            }
-
-            if let Some(email) = &self.email {
-                handles.push(scope.spawn(move || {
-                    let res = match payload.html_body.as_deref() {
-                        Some(html) => email.send_html(&payload.subject, html),
-                        None => email.send(&payload.subject, &payload.plain_text),
-                    };
-                    match res {
-                        Ok(()) => NotifyAttempt::success(email.name()),
-                        Err(err) => {
-                            warn!("Email notification failed: {err:#}");
-                            NotifyAttempt::failure(email.name(), format!("{err:#}"))
-                        }
-                    }
-                }));
-            }
-
-            if let Some(pushgo) = &self.pushgo {
-                handles.push(scope.spawn(move || {
-                    let body = payload
-                        .markdown_body
-                        .as_deref()
-                        .unwrap_or(&payload.plain_text);
-                    match pushgo.send(&payload.subject, body) {
-                        Ok(()) => NotifyAttempt::success(pushgo.name()),
-                        Err(err) => {
-                            warn!("Pushgo notification failed: {err:#}");
-                            NotifyAttempt::failure(pushgo.name(), format!("{err:#}"))
-                        }
-                    }
-                }));
-            }
+                    })
+                })
+                .collect();
 
             handles
                 .into_iter()

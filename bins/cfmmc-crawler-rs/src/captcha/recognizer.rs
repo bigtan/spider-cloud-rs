@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 use zeroize::Zeroize;
 
+use crate::cfmmc::safe_redirect_policy;
 use crate::env_config::redact_secret;
 
 const DEFAULT_TOKEN_URL: &str = "https://aip.baidubce.com/oauth/2.0/token";
@@ -166,6 +167,7 @@ impl BaiduOcrCaptchaRecognizer {
         }
 
         let client = Client::builder()
+            .redirect(safe_redirect_policy())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .build()
@@ -295,8 +297,14 @@ impl OnnxCaptchaRecognizer {
         let env = ort::init()
             .build()
             .context("Failed to initialize ONNX Runtime environment")?;
+        // Single-threaded execution eliminates thread-pool spawn & synchronization overhead
+        // for tiny `[1, 3, 48, 320]` CAPTCHA tensors, especially inside containers / low-vCPU hosts.
         let session = Session::builder(&env)
             .context("Failed to create ONNX Runtime session builder")?
+            .with_intra_threads(1)
+            .map_err(|e| anyhow!("Failed to set ONNX Runtime intra-op threads: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("Failed to set ONNX Runtime inter-op threads: {e}"))?
             .commit_from_file(&options.model_path)
             .with_context(|| {
                 format!(
@@ -459,11 +467,11 @@ pub(crate) fn filter_baidu_ocr_words<I>(words: I) -> String
 where
     I: IntoIterator<Item = String>,
 {
-    words
-        .into_iter()
-        .flat_map(|word| word.chars().collect::<Vec<_>>())
-        .filter(char::is_ascii_alphanumeric)
-        .collect()
+    let mut out = String::new();
+    for word in words {
+        out.extend(word.chars().filter(char::is_ascii_alphanumeric));
+    }
+    out
 }
 
 fn save_debug_captcha(log_dir: &Path, file_name: &str, image_bytes: &[u8]) {
@@ -502,13 +510,21 @@ fn preprocess_image(image_bytes: &[u8]) -> Result<Array4<f32>> {
     // The padded region stays 0.0: PaddleOCR pads the already-normalized array with
     // zeros (which is distinct from a normalized black pixel at -1.0).
     let mut data = Array4::<f32>::zeros((1, CHANNELS, REC_HEIGHT, REC_MAX_WIDTH));
+    let plane_stride = REC_HEIGHT * REC_MAX_WIDTH;
+    let slice = data
+        .as_slice_mut()
+        .expect("fresh Array4::zeros is standard contiguous layout");
+    let (b_plane, rest) = slice.split_at_mut(plane_stride);
+    let (g_plane, r_plane) = rest.split_at_mut(plane_stride);
+
     for y in 0..REC_HEIGHT {
+        let row_offset = y * REC_MAX_WIDTH;
         for x in 0..resized_w {
             // image crate yields RGB; the model expects BGR channel order.
             let pixel = resized.get_pixel(x as u32, y as u32).0;
-            data[[0, 0, y, x]] = normalize(pixel[2]);
-            data[[0, 1, y, x]] = normalize(pixel[1]);
-            data[[0, 2, y, x]] = normalize(pixel[0]);
+            b_plane[row_offset + x] = normalize(pixel[2]);
+            g_plane[row_offset + x] = normalize(pixel[1]);
+            r_plane[row_offset + x] = normalize(pixel[0]);
         }
     }
 
@@ -770,5 +786,26 @@ mod tests {
         assert!(saved.is_file());
         assert_eq!(std::fs::read(&saved).unwrap(), b"onnx-img");
         let _ = std::fs::remove_dir_all(&log_dir);
+    }
+
+    #[test]
+    fn preprocess_image_lays_out_bgr_planes_and_zero_padding() {
+        let mut img = image::RgbImage::new(48, 48);
+        img.put_pixel(0, 0, image::Rgb([255, 128, 0]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        let tensor = preprocess_image(&png_bytes).unwrap();
+        assert_eq!(tensor.shape(), &[1, 3, 48, 320]);
+        // B channel = 0 -> -1.0, R channel = 255 -> +1.0
+        assert!((tensor[[0, 0, 0, 0]] - (-1.0)).abs() < 1e-4);
+        assert!((tensor[[0, 2, 0, 0]] - 1.0).abs() < 1e-4);
+        // Right-padded columns (>= 48) remain exact 0.0
+        assert_eq!(tensor[[0, 0, 0, 200]], 0.0);
+        assert_eq!(tensor[[0, 2, 47, 319]], 0.0);
     }
 }

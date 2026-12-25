@@ -1,5 +1,6 @@
-use calamine::{Data, Reader, open_workbook_auto};
+use calamine::{Data, Reader, Sheets, open_workbook_auto, open_workbook_auto_from_rs};
 use std::collections::HashMap;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 use tracing::{debug, error, info, warn};
 
@@ -25,13 +26,6 @@ pub fn extract_daily_values<P: AsRef<Path>>(
         path, sheet_name
     );
 
-    let mut result = HashMap::new();
-    let mut found_keys = 0;
-
-    for key in SETTLEMENT_KEYS {
-        result.insert(key.to_string(), 0.0);
-    }
-
     let mut workbook = match open_workbook_auto(path) {
         Ok(wb) => {
             debug!("Workbook opened successfully");
@@ -42,6 +36,21 @@ pub fn extract_daily_values<P: AsRef<Path>>(
             return None;
         }
     };
+
+    extract_from_workbook(&mut workbook, sheet_name)
+}
+
+/// Extract settlement values directly from an already-opened [`calamine::Sheets`] workbook.
+pub(crate) fn extract_from_workbook<RS: Read + Seek>(
+    workbook: &mut Sheets<RS>,
+    sheet_name: &str,
+) -> Option<(HashMap<String, f64>, usize)> {
+    let mut result = HashMap::new();
+    let mut found_keys = 0;
+
+    for key in SETTLEMENT_KEYS {
+        result.insert(key.to_string(), 0.0);
+    }
 
     let sheet = match workbook.worksheet_range(sheet_name) {
         Ok(range) => {
@@ -106,6 +115,20 @@ pub fn extract_daily_values<P: AsRef<Path>>(
 
     log_extraction_summary(found_keys, &result);
     Some((result, found_keys))
+}
+
+/// Validate and extract settlement values directly from in-memory Excel bytes in a single pass.
+///
+/// Returns `Err` if `bytes` is not a valid Excel workbook, `Ok(None)` if `sheet_name` is absent,
+/// or `Ok(Some((values, found_keys)))` when extracted.
+pub fn validate_and_extract_from_bytes(
+    bytes: &[u8],
+    sheet_name: &str,
+) -> anyhow::Result<Option<(HashMap<String, f64>, usize)>> {
+    use anyhow::Context;
+    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes))
+        .context("Downloaded file is not a valid Excel workbook")?;
+    Ok(extract_from_workbook(&mut workbook, sheet_name))
 }
 
 #[cfg(test)]

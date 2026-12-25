@@ -26,18 +26,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable
+          components: clippy
       - name: Rust Cache
         if: matrix.os == 'windows-latest'
         uses: Swatinem/rust-cache@v2
-      - name: Build Linux binaries on Debian 13
+      - name: Build and test Linux binaries on Debian 13
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           docker run --rm --platform linux/amd64 \
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
             -e CARGO_TARGET_DIR=/workspace/target/debian13 \
-            rust:1-trixie \
-            cargo build --release --bins --locked
+            rust:1-trixie sh -ec '
+              rustup component add clippy
+              cargo clippy --workspace --all-targets --locked -- -D warnings
+              cargo build --release --bins --locked
+              cargo test --workspace --release --all-targets --locked
+            '
       - name: Verify Linux binaries on Debian 13
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -64,9 +69,15 @@ jobs:
                 grep -q "Too many arguments" /tmp/startup.txt
               done
             '
+      - name: Clippy (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Build Windows binaries
         if: matrix.os == 'windows-latest'
         run: cargo build --release --bins --locked
+      - name: Run tests (Windows)
+        if: matrix.os == 'windows-latest'
+        run: cargo test --workspace --release --all-targets --locked
       - name: Prepare release bundle
         shell: bash
         run: |
@@ -130,12 +141,21 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: dist
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          find dist -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} release_assets/ \;
+          (cd release_assets && sha256sum * | sort -k2 > SHA256SUMS)
+          cat release_assets/SHA256SUMS
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/**/*.zip
-            dist/**/*.tar.gz
+            release_assets/*.zip
+            release_assets/*.tar.gz
+            release_assets/SHA256SUMS
           body_path: RELEASE_NOTES.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

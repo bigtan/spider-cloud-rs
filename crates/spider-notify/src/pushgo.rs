@@ -1,5 +1,5 @@
 use crate::config::validate_notify_url;
-use crate::{Notifier, Result};
+use crate::{NotificationPayload, Notifier, Result, safe_redirect_policy, truncate_snippet};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use anyhow::{Context, anyhow};
@@ -8,11 +8,19 @@ use base64::engine::general_purpose::STANDARD as Base64Standard;
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{Map, Value, json};
+use spider_common::retry::{backoff_with_jitter, is_retryable_http_status};
 use std::fmt;
+use std::io::Read;
+use std::thread::sleep;
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+const NOTIFY_MAX_RETRIES: u32 = 2;
+const NOTIFY_BACKOFF_BASE_MS: u64 = 250;
+const NOTIFY_BACKOFF_MAX_MS: u64 = 2_000;
+const MAX_ERROR_BODY_BYTES: usize = 512;
 
 /// Pushgo AES-GCM encrypted push notifier.
 pub struct PushgoNotifier {
@@ -53,6 +61,7 @@ impl PushgoNotifier {
     ) -> Result<Self> {
         validate_notify_url(&url, "pushgo.url")?;
         let client = Client::builder()
+            .redirect(safe_redirect_policy())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
@@ -139,27 +148,82 @@ impl Notifier for PushgoNotifier {
 
         debug!("Sending Pushgo notification to: {}", self.url);
 
-        let response = self
-            .client
-            .post(&self.url)
-            .header(
-                "Authorization",
-                format!("Bearer {}", self.api_token.as_str()),
-            )
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .json(&post_body)
-            .send()
-            .context("Pushgo HTTP request failed")?;
+        let auth_header = Zeroizing::new(format!("Bearer {}", self.api_token.as_str()));
+        let mut attempt = 0u32;
+        loop {
+            let result = self
+                .client
+                .post(&self.url)
+                .header("Authorization", auth_header.as_str())
+                .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                .json(&post_body)
+                .send();
 
-        if response.status().is_success() {
-            info!("Pushgo notification sent: {}", subject);
-            Ok(())
-        } else {
-            let status = response.status();
-            let body = response.text().unwrap_or_default();
-            error!("Failed to send Pushgo notification: {}", status);
-            anyhow::bail!("pushgo request failed: {} {}", status, body)
+            match result {
+                Ok(response) if response.status().is_success() => {
+                    info!("Pushgo notification sent: {}", subject);
+                    return Ok(());
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    if is_retryable_http_status(status.as_u16()) && attempt < NOTIFY_MAX_RETRIES {
+                        let delay = backoff_with_jitter(
+                            attempt,
+                            NOTIFY_BACKOFF_BASE_MS,
+                            NOTIFY_BACKOFF_MAX_MS,
+                        );
+                        warn!(
+                            "Pushgo returned retryable status {} (attempt {}/{}), retrying in {:?}",
+                            status,
+                            attempt + 1,
+                            NOTIFY_MAX_RETRIES,
+                            delay
+                        );
+                        attempt += 1;
+                        sleep(delay);
+                        continue;
+                    }
+                    let mut raw_bytes = Vec::with_capacity(MAX_ERROR_BODY_BYTES);
+                    let _ = response
+                        .take(MAX_ERROR_BODY_BYTES as u64)
+                        .read_to_end(&mut raw_bytes);
+                    let body = truncate_snippet(&String::from_utf8_lossy(&raw_bytes), 200);
+                    error!("Failed to send Pushgo notification: {}", status);
+                    if body.is_empty() {
+                        anyhow::bail!("pushgo request failed: {}", status);
+                    } else {
+                        anyhow::bail!("pushgo request failed: {} {}", status, body);
+                    }
+                }
+                Err(err) => {
+                    if err.is_timeout() && attempt < NOTIFY_MAX_RETRIES {
+                        let delay = backoff_with_jitter(
+                            attempt,
+                            NOTIFY_BACKOFF_BASE_MS,
+                            NOTIFY_BACKOFF_MAX_MS,
+                        );
+                        warn!(
+                            "Pushgo request timed out (attempt {}/{}), retrying in {:?}",
+                            attempt + 1,
+                            NOTIFY_MAX_RETRIES,
+                            delay
+                        );
+                        attempt += 1;
+                        sleep(delay);
+                        continue;
+                    }
+                    return Err(err).context("Pushgo HTTP request failed");
+                }
+            }
         }
+    }
+
+    fn send_payload(&self, payload: &NotificationPayload) -> Result<()> {
+        let body = payload
+            .markdown_body
+            .as_deref()
+            .unwrap_or(&payload.plain_text);
+        self.send(&payload.subject, body)
     }
 }
 

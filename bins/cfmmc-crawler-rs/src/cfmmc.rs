@@ -4,10 +4,11 @@ use reqwest::blocking::{Client, Response};
 use reqwest::header::{
     ACCEPT, ACCEPT_LANGUAGE, CONNECTION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT,
 };
-use spider_common::fs::AtomicTempFile;
+use spider_common::fs::write_private_atomic;
+use std::collections::HashMap;
 use std::env;
 use std::fmt;
-use std::io::Write;
+use std::io::Read;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
@@ -15,9 +16,28 @@ use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::captcha::recognizer::CaptchaRecognizer;
+use crate::xls_parser::validate_and_extract_from_bytes;
 
 const DEFAULT_BASE_URL: &str = "https://investorservice.cfmmc.com";
 const MAX_LOGIN_ATTEMPTS: usize = 10;
+const MAX_HTML_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CAPTCHA_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_XLS_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+pub(crate) fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many HTTP redirects");
+        }
+        if let Some(prev) = attempt.previous().last()
+            && prev.scheme() == "https"
+            && attempt.url().scheme() != "https"
+        {
+            return attempt.error("refusing HTTPS to non-HTTPS redirect downgrade");
+        }
+        attempt.follow()
+    })
+}
 
 pub struct CFMMCCollector<'a> {
     pub user_id: String,
@@ -55,6 +75,7 @@ impl<'a> CFMMCCollector<'a> {
     ) -> Result<Self> {
         let client = Client::builder()
             .cookie_store(true)
+            .redirect(safe_redirect_policy())
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
             .build()
@@ -145,7 +166,7 @@ impl<'a> CFMMCCollector<'a> {
             .send()
             .context("Failed to send GET /login.do request")?;
         let resp = ensure_success(resp, "GET /login.do")?;
-        let content = resp.text().context("Failed to read login page response")?;
+        let content = read_bounded_text(resp, MAX_HTML_RESPONSE_BYTES, "login page response")?;
         debug!("Login page fetched successfully");
 
         Self::extract_vericode_token(&content)
@@ -184,9 +205,8 @@ impl<'a> CFMMCCollector<'a> {
             }
 
             let captcha_ct = response_content_type(&captcha_resp);
-            let captcha_img = captcha_resp
-                .bytes()
-                .context("Failed to read CAPTCHA image bytes")?;
+            let captcha_img =
+                read_bounded_bytes(captcha_resp, MAX_CAPTCHA_IMAGE_BYTES, "CAPTCHA image")?;
             if is_html_response(captcha_ct.as_deref(), &captcha_img) {
                 if attempt + 1 < MAX_LOGIN_ATTEMPTS {
                     warn!(
@@ -232,7 +252,7 @@ impl<'a> CFMMCCollector<'a> {
                 .send()
                 .context("Failed to submit login form")?;
             let resp = ensure_success(resp, "POST /login.do")?;
-            let resp_text = resp.text().context("Failed to read login response")?;
+            let resp_text = read_bounded_text(resp, MAX_HTML_RESPONSE_BYTES, "login response")?;
 
             if resp_text.contains("客户权益") && !resp_text.contains("验证码错误") {
                 info!("Login successful for user: {}", self.user_id);
@@ -276,9 +296,7 @@ impl<'a> CFMMCCollector<'a> {
             .send()
             .context("Failed to send setParameter request")?;
         let resp = ensure_success(resp, "POST /customer/setParameter.do")?;
-        let text = resp
-            .text()
-            .context("Failed to read setParameter response")?;
+        let text = read_bounded_text(resp, MAX_HTML_RESPONSE_BYTES, "setParameter response")?;
 
         if text.contains("客户权益") && !text.contains("验证码错误") {
             info!("Parameter set successfully for trade date: {}", trade_date);
@@ -292,7 +310,28 @@ impl<'a> CFMMCCollector<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn download_xls(&self, save_path: &Path) -> Result<()> {
+        let bytes = self.fetch_validated_xls_bytes(save_path)?;
+        calamine::open_workbook_auto_from_rs(std::io::Cursor::new(&bytes))
+            .context("Downloaded file is not a valid Excel workbook")?;
+        persist_xls_bytes(save_path, &bytes)
+    }
+
+    /// Download the Excel settlement workbook, validate and extract `sheet_name` values in-memory
+    /// in a single pass, and atomically persist the verified workbook to `save_path`.
+    pub fn download_xls_and_extract(
+        &self,
+        save_path: &Path,
+        sheet_name: &str,
+    ) -> Result<Option<(HashMap<String, f64>, usize)>> {
+        let bytes = self.fetch_validated_xls_bytes(save_path)?;
+        let extracted = validate_and_extract_from_bytes(&bytes, sheet_name)?;
+        persist_xls_bytes(save_path, &bytes)?;
+        Ok(extracted)
+    }
+
+    fn fetch_validated_xls_bytes(&self, save_path: &Path) -> Result<Vec<u8>> {
         info!("Starting XLS download to: {:?}", save_path);
 
         let url = format!(
@@ -310,47 +349,10 @@ impl<'a> CFMMCCollector<'a> {
             .context("Failed to send XLS download request")?;
         let resp = ensure_success(resp, "GET setupViewCustomerDetailFromCompanyWithExcel.do")?;
         let content_type = response_content_type(&resp);
-        let bytes = resp.bytes().context("Failed to read XLS response bytes")?;
+        let bytes = read_bounded_bytes(resp, MAX_XLS_RESPONSE_BYTES, "XLS response")?;
 
         validate_xls_response_bytes(content_type.as_deref(), &bytes)?;
-
-        if let Some(parent) = save_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create parent directory: {}", parent.display())
-            })?;
-        }
-
-        let mut temp = AtomicTempFile::new(save_path).with_context(|| {
-            format!(
-                "Failed to create atomic temp file for {}",
-                save_path.display()
-            )
-        })?;
-        temp.file_mut()
-            .write_all(&bytes)
-            .context("Failed to write XLS bytes to temp file")?;
-        temp.file_mut()
-            .flush()
-            .context("Failed to flush XLS temp file")?;
-        temp.file_mut()
-            .sync_all()
-            .context("Failed to sync XLS temp file")?;
-
-        {
-            // Close the calamine file handle before persist() renames the temp file (required on Windows).
-            let _workbook = calamine::open_workbook_auto(temp.temp_path())
-                .context("Downloaded file is not a valid Excel workbook")?;
-        }
-
-        temp.persist()
-            .with_context(|| format!("Failed to persist XLS file to {}", save_path.display()))?;
-
-        info!(
-            "XLS file downloaded successfully to: {:?} (size: {} bytes)",
-            save_path,
-            bytes.len()
-        );
-        Ok(())
+        Ok(bytes)
     }
 
     fn extract_vericode_token(html: &str) -> Result<String> {
@@ -369,6 +371,38 @@ impl<'a> CFMMCCollector<'a> {
         error!("Failed to extract CAPTCHA token from HTML");
         Err(anyhow!("Failed to extract CAPTCHA token"))
     }
+}
+
+fn persist_xls_bytes(save_path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_atomic(save_path, bytes)
+        .with_context(|| format!("Failed to persist XLS file to {}", save_path.display()))?;
+    info!(
+        "XLS file downloaded successfully to: {:?} (size: {} bytes)",
+        save_path,
+        bytes.len()
+    );
+    Ok(())
+}
+
+fn read_bounded_bytes(resp: Response, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("{label} exceeds maximum allowed size ({len} > {max_bytes} bytes)");
+    }
+    let mut buf = Vec::new();
+    resp.take((max_bytes as u64) + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed to read {label} bytes"))?;
+    if buf.len() > max_bytes {
+        bail!("{label} exceeds maximum allowed size (> {max_bytes} bytes)");
+    }
+    Ok(buf)
+}
+
+fn read_bounded_text(resp: Response, max_bytes: usize, label: &str) -> Result<String> {
+    let bytes = read_bounded_bytes(resp, max_bytes, label)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn ensure_success(resp: Response, action: &str) -> Result<Response> {
@@ -440,7 +474,7 @@ pub(crate) fn validate_xls_response_bytes(content_type: Option<&str>, bytes: &[u
 pub(crate) mod tests {
     use super::*;
     use crate::xls_parser::test_helpers::build_minimal_xlsx;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};

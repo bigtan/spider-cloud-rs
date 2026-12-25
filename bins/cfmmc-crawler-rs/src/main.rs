@@ -2,11 +2,12 @@
 
 use anyhow::{Context, Result, bail};
 use indexmap::IndexMap;
-use spider_common::cli::{CliAction, parse_cli};
+use spider_common::cli::{CliAction, parse_cli_os};
 use spider_common::logging;
 use spider_notify::NotificationDispatcher;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{error, info, warn};
 
 mod captcha;
@@ -25,25 +26,29 @@ use notifier::build_notification_payload;
 use xls_parser::extract_daily_values;
 
 const SETTLEMENT_SHEET_NAME: &str = "客户交易结算日报";
+static LOGGING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
-            // Logging may not be initialized yet; always write to stderr for cron/CI.
-            eprintln!("Error: {err:#}");
-            error!("CFMMC Crawler failed: {err:#}");
+            if LOGGING_INITIALIZED.load(Ordering::Relaxed) {
+                error!("CFMMC Crawler failed: {err:#}");
+            } else {
+                // Logging was not initialized yet; write directly to stderr for cron/CI.
+                eprintln!("Error: {err:#}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
 }
 
 fn run() -> Result<()> {
-    let cli = match parse_cli(
+    let cli = match parse_cli_os(
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
         "CFMMC daily settlement statement crawler and notifier",
-        std::env::args().skip(1),
+        std::env::args_os().skip(1),
     )? {
         CliAction::PrintHelp(help) => {
             println!("{help}");
@@ -70,6 +75,7 @@ fn run() -> Result<()> {
         )
         .context("Failed to initialize logging")?;
     }
+    LOGGING_INITIALIZED.store(true, Ordering::Relaxed);
 
     let debug = config.debug;
     if debug {
@@ -148,7 +154,7 @@ fn run() -> Result<()> {
         info!("Processing account: {}", account);
         let xls_path = data_dir.join(format!("{account}_{date}.xlsx"));
 
-        let extraction = load_or_fetch_and_extract(&xls_path, account, |target_path| {
+        let extraction = load_or_fetch_and_extract_in_memory(&xls_path, account, |target_path| {
             let mut collector = CFMMCCollector::new(
                 account.clone(),
                 password.clone(),
@@ -166,11 +172,11 @@ fn run() -> Result<()> {
                 .context("set parameter failed")?;
             info!("Parameter set successfully for account: {}", account);
 
-            collector
-                .download_xls(target_path)
+            let extracted = collector
+                .download_xls_and_extract(target_path, SETTLEMENT_SHEET_NAME)
                 .context("download failed")?;
             info!("Downloaded XLS file for account: {}", account);
-            Ok(())
+            Ok(extracted)
         });
 
         match extraction {
@@ -243,33 +249,31 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// Read settlement values from `xls_path`, downloading it if absent.
+/// Read settlement values from `xls_path`, or fetch + extract in memory in one pass if absent.
 ///
 /// If a pre-existing cached file fails extraction (`None`), logs a warning,
-/// removes the corrupted cache file, and invokes `fetch_fn` once to recover.
-pub(crate) fn load_or_fetch_and_extract<F>(
+/// removes the corrupted cache file, and invokes `fetch_and_extract_fn` once to recover.
+pub(crate) fn load_or_fetch_and_extract_in_memory<F>(
     xls_path: &Path,
     account: &str,
-    mut fetch_fn: F,
+    mut fetch_and_extract_fn: F,
 ) -> Result<Option<(HashMap<String, f64>, usize)>>
 where
-    F: FnMut(&Path) -> Result<()>,
+    F: FnMut(&Path) -> Result<Option<(HashMap<String, f64>, usize)>>,
 {
-    let used_cache = xls_path.exists();
-    if used_cache {
-        info!(
-            "Using existing local file for account {}: {}",
-            account,
-            xls_path.display()
-        );
-    } else {
+    if !xls_path.exists() {
         info!("Local file not found, downloading: {}", xls_path.display());
-        fetch_fn(xls_path)?;
+        return fetch_and_extract_fn(xls_path);
     }
 
+    info!(
+        "Using existing local file for account {}: {}",
+        account,
+        xls_path.display()
+    );
     match extract_daily_values(xls_path, SETTLEMENT_SHEET_NAME) {
         Some(res) => Ok(Some(res)),
-        None if used_cache => {
+        None => {
             warn!(
                 "Existing cached file {} for account {} is corrupted or unreadable; removing and re-downloading once",
                 xls_path.display(),
@@ -285,11 +289,24 @@ where
                     )
                 });
             }
-            fetch_fn(xls_path)?;
-            Ok(extract_daily_values(xls_path, SETTLEMENT_SHEET_NAME))
+            fetch_and_extract_fn(xls_path)
         }
-        None => Ok(None),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn load_or_fetch_and_extract<F>(
+    xls_path: &Path,
+    account: &str,
+    mut fetch_fn: F,
+) -> Result<Option<(HashMap<String, f64>, usize)>>
+where
+    F: FnMut(&Path) -> Result<()>,
+{
+    load_or_fetch_and_extract_in_memory(xls_path, account, |target| {
+        fetch_fn(target)?;
+        Ok(extract_daily_values(target, SETTLEMENT_SHEET_NAME))
+    })
 }
 
 fn build_captcha_recognizer(

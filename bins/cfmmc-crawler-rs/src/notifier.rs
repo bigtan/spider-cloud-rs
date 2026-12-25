@@ -1,5 +1,5 @@
 use indexmap::IndexMap;
-use spider_notify::{NotificationPayload, escape_html};
+use spider_notify::{NotificationPayload, escape_html, escape_markdown_cell, render_email_shell};
 use std::collections::HashMap;
 use tracing::debug;
 
@@ -107,14 +107,17 @@ pub fn build_chanify_message(date_str: &str, accounts_data: &AccountsData) -> St
 pub fn build_pushgo_markdown(date_str: &str, accounts_data: &AccountsData) -> String {
     let mut body = format!("> {date_str}\n\n");
     for (account, data) in accounts_data {
+        let safe_account = escape_markdown_cell(account);
         let Some(data) = data else {
-            body.push_str(&format!("## 账户 {account}\n\n⚠️ 未获取到结算数据\n\n"));
+            body.push_str(&format!(
+                "## 账户 {safe_account}\n\n⚠️ 未获取到结算数据\n\n"
+            ));
             continue;
         };
 
         let m = SettlementMetrics::from_map(data);
         body.push_str(&format!(
-            "## 账户 {account}\n\n| 项目 | 数值 |\n| --- | --- |\n| 客户权益 | ￥{:.2} |\n| 平仓盈亏 | ￥{:.2} |\n| 浮动盈亏 | ￥{:.2} |\n| 风险度 | {:.2}% |\n| 交易手续费 | ￥{:.2} |\n\n",
+            "## 账户 {safe_account}\n\n| 项目 | 数值 |\n| --- | --- |\n| 客户权益 | ￥{:.2} |\n| 平仓盈亏 | ￥{:.2} |\n| 浮动盈亏 | ￥{:.2} |\n| 风险度 | {:.2}% |\n| 交易手续费 | ￥{:.2} |\n\n",
             m.equity, m.closed_pnl, m.float_pnl, m.risk, m.fee
         ));
     }
@@ -187,7 +190,8 @@ pub fn build_email_html(date_str: &str, accounts_data: &AccountsData) -> String 
         ));
     }
 
-    content
+    let subject = format!("CFMMC 账户数据 - {date_str}");
+    render_email_shell(&subject, "#3498db", "📊", &content)
 }
 
 #[cfg(test)]
@@ -215,6 +219,8 @@ mod tests {
         assert!(html.contains("acc&amp;&quot;2&quot;"));
         assert!(html.contains("10000.50"));
         assert!(html.contains("15.00%"));
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(html.contains("charset=\"UTF-8\""));
     }
 
     #[test]

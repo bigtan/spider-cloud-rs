@@ -6,10 +6,14 @@ mod utils;
 
 use anyhow::{Context, Result};
 use spider_common::archive::{ArchiveConfig, create_archive};
-use spider_common::cli::{CliAction, parse_cli};
+use spider_common::cli::{CliAction, parse_cli_os};
 use spider_common::logging;
-use spider_uploader::{UploadAttempt, UploadCoordinator, UploadResult, UploadSkippedReason};
-use std::path::Path;
+use spider_uploader::{
+    FileDigests, UploadAttempt, UploadCoordinator, UploadResult, UploadSkippedReason,
+    compute_file_digests_for,
+};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, UploadMode};
@@ -23,11 +27,11 @@ enum UploadTarget {
 }
 
 fn main() -> Result<()> {
-    let args = match parse_cli(
+    let args = match parse_cli_os(
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
         "Archive local files and upload files or archives to cloud storage",
-        std::env::args().skip(1),
+        std::env::args_os().skip(1),
     )? {
         CliAction::PrintHelp(text) | CliAction::PrintVersion(text) => {
             println!("{text}");
@@ -224,23 +228,66 @@ fn handle_files_mode(
 
     info!("Found {} file(s) to upload", files.len());
 
+    let digest_reqs = coordinator.digest_requirements();
     let mut results = Vec::with_capacity(files.len());
-    for file_path in files {
-        let file_display = file_path.display().to_string();
-        info!("Uploading file: {}", file_display);
 
-        match upload_file(config, &file_path, coordinator, UploadTarget::Files) {
-            Ok(result) => results.push(result),
-            Err(e) => {
-                error!("Failed to upload {}: {}", file_display, e);
-                results.push(UploadResult {
-                    overall_success: false,
-                    attempts: vec![UploadAttempt::failure(file_display, e.to_string())],
-                    skipped_reason: None,
-                });
+    // Pipeline streaming file digest computation (producer) with multi-cloud upload (consumer)
+    // so hashing file N+1 overlaps with network I/O for file N.
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, std::result::Result<FileDigests, String>)>(2);
+        let producer = scope.spawn(move || {
+            for file_path in files {
+                let res =
+                    compute_file_digests_for(&file_path, digest_reqs).map_err(|e| e.to_string());
+                if tx.send((file_path, res)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        for (file_path, digest_res) in rx {
+            let file_label = file_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| file_path.display().to_string());
+            info!("Uploading file: {}", file_path.display());
+
+            match digest_res {
+                Ok(digests) => match upload_file_with_digests(
+                    config,
+                    &file_path,
+                    &digests,
+                    coordinator,
+                    UploadTarget::Files,
+                ) {
+                    Ok(mut result) => {
+                        for attempt in &mut result.attempts {
+                            attempt.name = format!("{} ({file_label})", attempt.name);
+                        }
+                        results.push(result);
+                    }
+                    Err(e) => {
+                        error!("Failed to upload {}: {}", file_path.display(), e);
+                        results.push(UploadResult {
+                            overall_success: false,
+                            attempts: vec![UploadAttempt::failure(file_label, e.to_string())],
+                            skipped_reason: None,
+                        });
+                    }
+                },
+                Err(err) => {
+                    error!("Failed to hash {}: {}", file_path.display(), err);
+                    results.push(UploadResult {
+                        overall_success: false,
+                        attempts: vec![UploadAttempt::failure(file_label, err)],
+                        skipped_reason: None,
+                    });
+                }
             }
         }
-    }
+
+        let _ = producer.join();
+    });
 
     Ok(results)
 }
@@ -252,14 +299,34 @@ fn upload_file(
     target: UploadTarget,
 ) -> Result<UploadResult> {
     coordinator
-        .upload_to_dest(file_path, |provider| match (target, provider) {
-            (UploadTarget::Archive, "BaiduPan") => config.baidu_archive_dest(),
-            (UploadTarget::Archive, "Cloud189") => config.cloud189_archive_dest(),
-            (UploadTarget::Files, "BaiduPan") => config.baidu_files_dest(),
-            (UploadTarget::Files, "Cloud189") => config.cloud189_files_dest(),
-            _ => None,
+        .upload_to_dest(file_path, |provider| {
+            dest_for_target(config, target, provider)
         })
         .map_err(anyhow::Error::from)
+}
+
+fn upload_file_with_digests(
+    config: &Config,
+    file_path: &Path,
+    digests: &FileDigests,
+    coordinator: &mut UploadCoordinator,
+    target: UploadTarget,
+) -> Result<UploadResult> {
+    coordinator
+        .upload_with_digests_to_dest(file_path, digests, |provider| {
+            dest_for_target(config, target, provider)
+        })
+        .map_err(anyhow::Error::from)
+}
+
+fn dest_for_target(config: &Config, target: UploadTarget, provider: &str) -> Option<String> {
+    match (target, provider) {
+        (UploadTarget::Archive, "BaiduPan") => config.baidu_archive_dest(),
+        (UploadTarget::Archive, "Cloud189") => config.cloud189_archive_dest(),
+        (UploadTarget::Files, "BaiduPan") => config.baidu_files_dest(),
+        (UploadTarget::Files, "Cloud189") => config.cloud189_files_dest(),
+        _ => None,
+    }
 }
 
 fn has_failures(result: &UploadResult) -> bool {

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use glob::glob;
+use glob::{Pattern, glob};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info};
@@ -21,7 +22,15 @@ pub fn find_files_by_pattern(source_folder: &str, pattern: &str) -> Result<Vec<P
     let full_pattern = if Path::new(pattern).is_absolute() {
         pattern.to_string()
     } else {
-        source_path.join(pattern).to_string_lossy().into_owned()
+        // Escape glob metacharacters (`[`, `]`, `*`, `?`) inside `source_folder` so
+        // directory names like `data/[Prod-01]/` are matched literally.
+        let escaped_base = Pattern::escape(&source_path.to_string_lossy());
+        let sep = if escaped_base.ends_with(['/', '\\']) {
+            ""
+        } else {
+            "/"
+        };
+        format!("{escaped_base}{sep}{pattern}")
     };
 
     debug!("Searching for files with pattern: {}", full_pattern);
@@ -42,8 +51,26 @@ pub fn find_files_by_pattern(source_folder: &str, pattern: &str) -> Result<Vec<P
     }
 
     files.sort();
+    ensure_unique_basenames(&files)?;
     info!("Found {} file(s) matching pattern", files.len());
     Ok(files)
+}
+
+fn ensure_unique_basenames(files: &[PathBuf]) -> Result<()> {
+    let mut seen: HashMap<&std::ffi::OsStr, &Path> = HashMap::with_capacity(files.len());
+    for path in files {
+        if let Some(name) = path.file_name()
+            && let Some(first) = seen.insert(name, path.as_path())
+        {
+            anyhow::bail!(
+                "Duplicate filename '{}' matched in multiple directories ('{}' and '{}'); remote upload would overwrite",
+                name.to_string_lossy(),
+                first.display(),
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Find all regular files directly inside `folder` (non-recursive).
@@ -121,5 +148,27 @@ mod tests {
         assert_eq!(matched[1].file_name().unwrap(), "b.csv");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_files_by_pattern_escapes_brackets_in_source_folder_and_rejects_basename_collisions() {
+        let root = temp_dir("brackets");
+        let bracket_dir = root.join("server_[prod-01]");
+        fs::create_dir_all(&bracket_dir).unwrap();
+        fs::write(bracket_dir.join("report.csv"), b"ok").unwrap();
+
+        let matched = find_files_by_pattern(bracket_dir.to_str().unwrap(), "*.csv").unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].file_name().unwrap(), "report.csv");
+
+        // Recursive glob with colliding basenames must be rejected
+        fs::create_dir_all(bracket_dir.join("sub1")).unwrap();
+        fs::create_dir_all(bracket_dir.join("sub2")).unwrap();
+        fs::write(bracket_dir.join("sub1").join("dup.parquet"), b"1").unwrap();
+        fs::write(bracket_dir.join("sub2").join("dup.parquet"), b"2").unwrap();
+        let err = find_files_by_pattern(bracket_dir.to_str().unwrap(), "**/*.parquet").unwrap_err();
+        assert!(err.to_string().contains("Duplicate filename"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

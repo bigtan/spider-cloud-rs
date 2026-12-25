@@ -74,8 +74,8 @@ impl Cloud189Client {
         }
         let canonical = format!("/{}", segments.join("/"));
         self.folder_cache.retain(|cached_path, _| {
-            !canonical.starts_with(cached_path.as_str())
-                && !cached_path.starts_with(canonical.as_str())
+            !is_same_or_subpath(&canonical, cached_path)
+                && !is_same_or_subpath(cached_path, &canonical)
         });
     }
 
@@ -348,4 +348,11 @@ pub(super) fn is_html_error_body(trimmed: &str) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
+fn is_same_or_subpath(candidate: &str, base: &str) -> bool {
+    candidate == base
+        || candidate
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'))
 }

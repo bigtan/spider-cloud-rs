@@ -7,7 +7,7 @@ mod types;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use reqwest::blocking::Client;
@@ -21,8 +21,9 @@ use self::types::{
 };
 use crate::config::{DEFAULT_MAX_CONCURRENT_CHUNKS, MAX_CONCURRENT_CHUNKS, MIN_CONCURRENT_CHUNKS};
 use crate::coordinator::Uploader;
-use crate::digest::{FileDigests, compute_file_digests};
+use crate::digest::{DigestRequirements, FileDigests, compute_file_digests};
 use crate::error::{Result, UploadError};
+use crate::io::api_redirect_policy;
 
 pub struct Cloud189Uploader {
     client: Cloud189Client,
@@ -38,7 +39,7 @@ impl fmt::Debug for Cloud189Uploader {
 
 struct Cloud189Client {
     api_client: Client,
-    transfer_client: Client,
+    transfer_client: OnceLock<Client>,
     jar: Arc<Jar>,
     config: Cloud189Config,
     folder_cache: HashMap<String, String>,
@@ -46,6 +47,24 @@ struct Cloud189Client {
     max_concurrent_chunks: usize,
     dry_run: bool,
     endpoints: Cloud189Endpoints,
+}
+
+impl Cloud189Client {
+    pub(super) fn get_transfer_client(&self) -> Result<&Client> {
+        if let Some(client) = self.transfer_client.get() {
+            return Ok(client);
+        }
+        // Object-storage presigned PUT endpoints do not use Cloud189 web session cookies
+        // and must not follow redirects.
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(TRANSFER_TIMEOUT)
+            .build()
+            .map_err(|e| UploadError::from_reqwest("create Cloud189 transfer HTTP client", e))?;
+        let _ = self.transfer_client.set(client);
+        Ok(self.transfer_client.get().expect("OnceLock initialized"))
+    }
 }
 
 impl fmt::Debug for Cloud189Client {
@@ -163,21 +182,15 @@ impl Cloud189Uploader {
         let jar = Arc::new(Jar::default());
         let api_client = Client::builder()
             .cookie_provider(jar.clone())
+            .redirect(api_redirect_policy())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(API_TIMEOUT)
             .build()
             .map_err(|e| UploadError::from_reqwest("create Cloud189 API HTTP client", e))?;
 
-        let transfer_client = Client::builder()
-            .cookie_provider(jar.clone())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TRANSFER_TIMEOUT)
-            .build()
-            .map_err(|e| UploadError::from_reqwest("create Cloud189 transfer HTTP client", e))?;
-
         Ok(Cloud189Client {
             api_client,
-            transfer_client,
+            transfer_client: OnceLock::new(),
             jar,
             config,
             folder_cache: HashMap::new(),
@@ -260,6 +273,10 @@ impl Uploader for Cloud189Uploader {
 
     fn needs_cloud189_digests(&self) -> bool {
         true
+    }
+
+    fn digest_requirements(&self) -> DigestRequirements {
+        DigestRequirements::CLOUD189
     }
 
     fn upload_with_digests(
@@ -503,13 +520,29 @@ mod tests {
         assert_eq!(client.resolve_folder("/apps", false).unwrap(), "100");
         assert_eq!(list_calls.load(Ordering::SeqCst), 2);
 
-        // Invalidate `/apps/backups` and re-resolve.
+        // Invalidate `/apps/backups` and re-resolve; unrelated sibling `/app` must remain cached!
+        client
+            .folder_cache
+            .insert("/app".to_string(), "999".to_string());
         client.invalidate_folder_cache("/apps/backups");
+        assert_eq!(
+            client.folder_cache.get("/app").map(String::as_str),
+            Some("999"),
+            "sibling prefix /app must not be evicted when invalidating /apps/backups"
+        );
+        // Conversely, invalidating `/app` must NOT evict `/apps` or `/apps/backups`.
         assert_eq!(
             client.resolve_folder("/apps/backups", false).unwrap(),
             "200"
         );
         assert_eq!(list_calls.load(Ordering::SeqCst), 4);
+        client.invalidate_folder_cache("/app");
+        assert!(!client.folder_cache.contains_key("/app"));
+        assert_eq!(
+            client.folder_cache.get("/apps/backups").map(String::as_str),
+            Some("200"),
+            "sibling /apps/backups must not be evicted when invalidating /app"
+        );
     }
 
     #[test]

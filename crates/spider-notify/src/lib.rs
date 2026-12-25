@@ -18,6 +18,62 @@ pub use pushgo::PushgoNotifier;
 pub trait Notifier: Send + Sync {
     fn name(&self) -> &str;
     fn send(&self, subject: &str, message: &str) -> Result<()>;
+
+    /// Deliver a multi-format [`NotificationPayload`], allowing channels to pick HTML,
+    /// Markdown, or plain text without special-casing inside [`NotificationDispatcher`].
+    fn send_payload(&self, payload: &NotificationPayload) -> Result<()> {
+        self.send(&payload.subject, &payload.plain_text)
+    }
+}
+
+/// Build an HTTP redirect policy that caps hops at 5 and forbids `https://` -> non-`https://` downgrades.
+pub(crate) fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many HTTP redirects");
+        }
+        if let Some(prev) = attempt.previous().last()
+            && prev.scheme() == "https"
+            && attempt.url().scheme() != "https"
+        {
+            return attempt.error("refusing HTTPS to non-HTTPS redirect downgrade");
+        }
+        attempt.follow()
+    })
+}
+
+/// Truncate an arbitrary UTF-8 string cleanly at character boundaries for error messages.
+pub(crate) fn truncate_snippet(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        trimmed.to_string()
+    } else {
+        let mut end = max_bytes;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    }
+}
+
+/// Escape pipe delimiters and collapse line breaks for safe interpolation into a GFM Markdown table cell.
+pub fn escape_markdown_cell(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Escape HTML special characters in dynamic strings interpolated into HTML email templates.
@@ -107,7 +163,7 @@ pub fn render_email_shell(
 
 #[cfg(test)]
 mod tests {
-    use super::{escape_html, render_email_shell};
+    use super::{escape_html, escape_markdown_cell, render_email_shell};
 
     #[test]
     fn escape_html_replaces_special_characters() {
@@ -129,5 +185,13 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("background-color: #3498db;"));
         assert!(html.contains("<p>ok</p>"));
+    }
+
+    #[test]
+    fn escape_markdown_cell_escapes_pipes_and_newlines() {
+        assert_eq!(
+            escape_markdown_cell("err: a|b\r\nline2\nline3"),
+            "err: a\\|b line2 line3"
+        );
     }
 }

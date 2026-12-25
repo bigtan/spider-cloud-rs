@@ -5,8 +5,8 @@
 debug = false
 server_location = "Backup Server"
 # custom_date = "2026-06-11"
-# work_dir defaults to the OS temporary directory when omitted.
-# work_dir = "/tmp"
+# work_dir defaults to a private "spider-cloud-backups" subdirectory inside the OS temporary directory.
+# work_dir = "/var/tmp/spider-cloud-backups"
 compression_level = 6
 # threads = 4
 
@@ -69,8 +69,8 @@ keep_archive = false
 
 [[backups]]
 archive_name = "database"
-command = "mysqldump -u user -ppassword dbname > /tmp/db.sql"
-source_path = "/tmp/db.sql"
+command = "mysqldump --defaults-extra-file=/etc/mysql/backup.cnf dbname > /var/backups/db.sql"
+source_path = "/var/backups/db.sql"
 keep_command_source = false
 remote_dir = "/apps/backups/{date}"
 keep_archive = false

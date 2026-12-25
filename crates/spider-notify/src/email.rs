@@ -1,20 +1,29 @@
-use crate::{Notifier, Result};
+use crate::{NotificationPayload, Notifier, Result};
 use lettre::message::Mailbox;
 use lettre::message::header::ContentType;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
+use spider_common::retry::backoff_with_jitter;
 use std::fmt;
+use std::sync::OnceLock;
+use std::thread::sleep;
 use std::time::Duration;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
-/// SMTP email notifier using TLS relay.
+const IMPLICIT_TLS_PORT: u16 = 465;
+const SMTP_MAX_RETRIES: u32 = 2;
+const SMTP_BACKOFF_BASE_MS: u64 = 300;
+const SMTP_BACKOFF_MAX_MS: u64 = 2_000;
+
+/// SMTP email notifier using automatic TLS mode selection (`465` -> implicit TLS, other ports -> STARTTLS).
 pub struct EmailNotifier {
     sender: String,
     password: Zeroizing<String>,
     recipient: String,
     smtp_host: String,
     smtp_port: u16,
+    mailer: OnceLock<SmtpTransport>,
 }
 
 impl fmt::Debug for EmailNotifier {
@@ -49,7 +58,34 @@ impl EmailNotifier {
             recipient,
             smtp_host,
             smtp_port,
+            mailer: OnceLock::new(),
         }
+    }
+
+    /// Return `true` when this notifier uses implicit TLS (`SMTPS` on port 465),
+    /// or `false` when it automatically uses `STARTTLS` (e.g. port 587).
+    pub fn uses_implicit_tls(&self) -> bool {
+        self.smtp_port == IMPLICIT_TLS_PORT
+    }
+
+    fn get_or_init_mailer(&self) -> Result<&SmtpTransport> {
+        if let Some(mailer) = self.mailer.get() {
+            return Ok(mailer);
+        }
+
+        let creds = Credentials::new(self.sender.clone(), self.password.as_str().to_string());
+        let builder = if self.uses_implicit_tls() {
+            SmtpTransport::relay(&self.smtp_host)?
+        } else {
+            SmtpTransport::starttls_relay(&self.smtp_host)?
+        };
+        let built = builder
+            .credentials(creds)
+            .port(self.smtp_port)
+            .timeout(Some(Duration::from_secs(20)))
+            .build();
+        let _ = self.mailer.set(built);
+        Ok(self.mailer.get().expect("OnceLock initialized"))
     }
 
     /// Send an HTML-formatted email body.
@@ -78,23 +114,39 @@ impl EmailNotifier {
             .header(content_type)
             .body(body.to_string())?;
 
-        let creds = Credentials::new(self.sender.clone(), self.password.as_str().to_string());
+        debug!(
+            "Connecting to SMTP server {}:{} (implicit_tls={})",
+            self.smtp_host,
+            self.smtp_port,
+            self.uses_implicit_tls()
+        );
+        let mailer = self.get_or_init_mailer()?;
 
-        debug!("Connecting to SMTP server {}", self.smtp_host);
-        let mailer = SmtpTransport::relay(&self.smtp_host)?
-            .credentials(creds)
-            .port(self.smtp_port)
-            .timeout(Some(Duration::from_secs(20)))
-            .build();
-
-        match mailer.send(&email) {
-            Ok(_) => {
-                info!("Email notification sent: {}", subject);
-                Ok(())
-            }
-            Err(e) => {
-                error!("Failed to send email notification: {:?}", e);
-                Err(e.into())
+        let mut attempt = 0u32;
+        loop {
+            match mailer.send(&email) {
+                Ok(_) => {
+                    info!("Email notification sent: {}", subject);
+                    return Ok(());
+                }
+                Err(e) => {
+                    if (e.is_transient() || e.is_timeout()) && attempt < SMTP_MAX_RETRIES {
+                        let delay =
+                            backoff_with_jitter(attempt, SMTP_BACKOFF_BASE_MS, SMTP_BACKOFF_MAX_MS);
+                        warn!(
+                            "SMTP send hit transient error (attempt {}/{}), retrying in {:?}: {:?}",
+                            attempt + 1,
+                            SMTP_MAX_RETRIES,
+                            delay,
+                            e
+                        );
+                        attempt += 1;
+                        sleep(delay);
+                        continue;
+                    }
+                    error!("Failed to send email notification: {:?}", e);
+                    return Err(e.into());
+                }
             }
         }
     }
@@ -107,6 +159,13 @@ impl Notifier for EmailNotifier {
 
     fn send(&self, subject: &str, message: &str) -> Result<()> {
         self.send_with_content_type(subject, message, ContentType::TEXT_PLAIN)
+    }
+
+    fn send_payload(&self, payload: &NotificationPayload) -> Result<()> {
+        match payload.html_body.as_deref() {
+            Some(html) => self.send_html(&payload.subject, html),
+            None => self.send(&payload.subject, &payload.plain_text),
+        }
     }
 }
 
@@ -152,5 +211,28 @@ mod tests {
         let dbg = format!("{notifier:?}");
         assert!(!dbg.contains("super-secret-smtp-pw"));
         assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn auto_switches_tls_mode_between_465_and_587() {
+        let smtps = EmailNotifier::with_smtp(
+            "sender@example.com".into(),
+            "pw".into(),
+            "to@example.com".into(),
+            "smtp.example.com".into(),
+            465,
+        );
+        assert!(smtps.uses_implicit_tls());
+        assert!(smtps.get_or_init_mailer().is_ok());
+
+        let starttls = EmailNotifier::with_smtp(
+            "sender@example.com".into(),
+            "pw".into(),
+            "to@example.com".into(),
+            "smtp.example.com".into(),
+            587,
+        );
+        assert!(!starttls.uses_implicit_tls());
+        assert!(starttls.get_or_init_mailer().is_ok());
     }
 }

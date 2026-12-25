@@ -78,7 +78,7 @@ cargo run --release --bin cloud-uploader-rs -- cloud-uploader.toml
 cargo run --release --bin backup-to-cloud -- backup.toml
 ```
 
-- Uses `work_dir` (defaulting to the OS temporary directory), `compression_level`, `threads`, `[uploader.*]`, `[notifier.*]`, and `[[backups]]`.
+- Uses `work_dir` (defaulting to a private `spider-cloud-backups` subdirectory inside the OS temporary directory), `compression_level`, `threads`, `[uploader.*]`, `[notifier.*]`, and `[[backups]]`.
 - Validates `archive_name` against path traversal and leading `-` before execution.
 
 ## Security & Performance Architecture

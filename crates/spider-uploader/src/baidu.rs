@@ -1,7 +1,7 @@
 use std::fmt;
-use std::fs::File;
-use std::io::{IsTerminal, Read, Seek, SeekFrom};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::Duration as StdDuration;
@@ -9,7 +9,7 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Duration, Utc};
 use reqwest::blocking::{Client, multipart};
 use serde::{Deserialize, Serialize};
-use spider_common::fs::write_private_atomic;
+use spider_common::fs::{FileLockGuard, write_private_atomic};
 use spider_common::retry::backoff_with_jitter;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -17,8 +17,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{DEFAULT_MAX_CONCURRENT_CHUNKS, MAX_CONCURRENT_CHUNKS, MIN_CONCURRENT_CHUNKS};
 use crate::coordinator::Uploader;
-use crate::digest::{BAIDU_CHUNK_SIZE, FileDigests, compute_file_digests};
-use crate::error::{RedactedStr, Result, UploadError, redact_secret_params, redacted_opt, snippet};
+use crate::digest::{BAIDU_CHUNK_SIZE, DigestRequirements, FileDigests, compute_file_digests};
+use crate::error::{
+    RedactedStr, Result, UploadError, redact_secret_params, redact_url, redacted_opt, snippet,
+};
+use crate::io::{SharedFileSource, api_redirect_policy};
 
 const BASE_URL: &str = "https://pan.baidu.com/rest/2.0/xpan";
 const OAUTH_URL: &str = "https://openapi.baidu.com/oauth/2.0";
@@ -128,7 +131,7 @@ pub struct BaiduPanUploader {
     config_file: PathBuf,
     token_data: Option<TokenData>,
     api_client: Client,
-    transfer_client: Client,
+    transfer_client: OnceLock<Client>,
     max_concurrent_chunks: usize,
     dry_run: bool,
     endpoints: BaiduEndpoints,
@@ -243,18 +246,11 @@ impl BaiduPanUploader {
         };
 
         let api_client = Client::builder()
+            .redirect(api_redirect_policy())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(API_TIMEOUT)
             .build()
             .map_err(|e| UploadError::from_reqwest("failed to build Baidu API HTTP client", e))?;
-
-        let transfer_client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TRANSFER_TIMEOUT)
-            .build()
-            .map_err(|e| {
-                UploadError::from_reqwest("failed to build Baidu transfer HTTP client", e)
-            })?;
 
         Ok(Self {
             app_key: Zeroizing::new(app_key),
@@ -262,11 +258,27 @@ impl BaiduPanUploader {
             config_file,
             token_data: None,
             api_client,
-            transfer_client,
+            transfer_client: OnceLock::new(),
             max_concurrent_chunks,
             dry_run,
             endpoints,
         })
+    }
+
+    fn get_transfer_client(&self) -> Result<&Client> {
+        if let Some(client) = self.transfer_client.get() {
+            return Ok(client);
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(TRANSFER_TIMEOUT)
+            .build()
+            .map_err(|e| {
+                UploadError::from_reqwest("failed to build Baidu transfer HTTP client", e)
+            })?;
+        let _ = self.transfer_client.set(client);
+        Ok(self.transfer_client.get().expect("OnceLock initialized"))
     }
 
     fn load_tokens(&mut self) -> Result<()> {
@@ -305,9 +317,9 @@ impl BaiduPanUploader {
             expires_at,
         };
 
-        let json = serde_json::to_string_pretty(&token_data).map_err(|e| {
+        let json = Zeroizing::new(serde_json::to_string_pretty(&token_data).map_err(|e| {
             UploadError::Protocol(format!("failed to serialize Baidu token data: {e}"))
-        })?;
+        })?);
         write_private_atomic(&self.config_file, json.as_bytes())?;
 
         self.token_data = Some(token_data);
@@ -349,12 +361,33 @@ impl BaiduPanUploader {
     }
 
     fn refresh_access_token(&mut self) -> Result<()> {
+        let _lock = FileLockGuard::acquire_sidecar(&self.config_file)?;
+
+        // Check whether a concurrent process already refreshed the token on disk while we waited
+        // on the lock, avoiding invalidating rotated refresh tokens.
+        let current_access = self
+            .token_data
+            .as_ref()
+            .map(|t| t.access_token.as_str())
+            .unwrap_or("");
+        if self.config_file.exists()
+            && let Ok(contents) = std::fs::read_to_string(&self.config_file)
+            && let Ok(disk_tokens) = serde_json::from_str::<TokenData>(&contents)
+            && !disk_tokens.access_token.is_empty()
+            && disk_tokens.access_token != current_access
+            && Utc::now() < disk_tokens.expires_at
+        {
+            info!("Loaded fresh Baidu Pan token updated by a concurrent process");
+            self.token_data = Some(disk_tokens);
+            return Ok(());
+        }
+
         let refresh_token = self
             .token_data
             .as_ref()
             .and_then(|t| t.refresh_token.as_ref())
             .filter(|t| !t.is_empty())
-            .cloned()
+            .map(|t| Zeroizing::new(t.clone()))
             .ok_or_else(|| {
                 UploadError::AuthExpired("no Baidu Pan refresh token available".to_string())
             })?;
@@ -414,7 +447,7 @@ impl BaiduPanUploader {
         Ok(token_response)
     }
 
-    fn get_valid_access_token(&mut self) -> Result<String> {
+    fn get_valid_access_token(&mut self) -> Result<Zeroizing<String>> {
         if !self.is_token_valid() {
             self.refresh_access_token()?;
         }
@@ -422,7 +455,7 @@ impl BaiduPanUploader {
         self.token_data
             .as_ref()
             .filter(|t| !t.access_token.is_empty())
-            .map(|t| t.access_token.clone())
+            .map(|t| Zeroizing::new(t.access_token.clone()))
             .ok_or_else(|| UploadError::AuthExpired("no Baidu Pan access token available".into()))
     }
 
@@ -538,15 +571,11 @@ impl BaiduPanUploader {
         let allow_http = self.endpoints.allow_loopback_http;
         let server = servers
             .into_iter()
-            .find(|s| {
-                s.server.starts_with("https://")
-                    || (allow_http
-                        && (s.server.starts_with("http://127.0.0.1")
-                            || s.server.starts_with("http://localhost")))
-            })
+            .find(|s| is_trusted_baidu_upload_server(&s.server, allow_http))
             .ok_or_else(|| {
                 UploadError::Protocol(
-                    "no HTTPS upload server found in Baidu locateupload response".to_string(),
+                    "no trusted HTTPS Baidu upload server found in locateupload response"
+                        .to_string(),
                 )
             })?;
 
@@ -777,6 +806,8 @@ impl BaiduPanUploader {
             .max_concurrent_chunks
             .min(chunks_to_upload.len())
             .max(1);
+        let transfer_client = self.get_transfer_client()?;
+        let file_source = SharedFileSource::new(local_path)?;
         let next_pos = AtomicUsize::new(0);
         let cancelled = AtomicBool::new(false);
         let pcs_upload_url = format!(
@@ -790,11 +821,9 @@ impl BaiduPanUploader {
                 let next_pos = &next_pos;
                 let cancelled = &cancelled;
                 let pcs_upload_url = &pcs_upload_url;
-                let transfer_client = &self.transfer_client;
+                let file_source = &file_source;
 
                 handles.push(scope.spawn(move || -> Result<()> {
-                    let mut file = File::open(local_path)?;
-
                     loop {
                         if cancelled.load(Ordering::Relaxed) {
                             return Ok(());
@@ -806,7 +835,7 @@ impl BaiduPanUploader {
                         let chunk_idx = chunks_to_upload[pos];
                         if let Err(err) = upload_single_chunk(
                             transfer_client,
-                            &mut file,
+                            file_source,
                             file_size,
                             chunk_idx,
                             pcs_upload_url,
@@ -868,7 +897,7 @@ impl BaiduPanUploader {
 #[allow(clippy::too_many_arguments)]
 fn upload_single_chunk(
     transfer_client: &Client,
-    file: &mut File,
+    file_source: &SharedFileSource,
     file_size: u64,
     chunk_idx: usize,
     pcs_upload_url: &str,
@@ -900,8 +929,7 @@ fn upload_single_chunk(
             ));
         }
 
-        file.seek(SeekFrom::Start(offset))?;
-        let chunk_reader = file.try_clone()?.take(len);
+        let chunk_reader = file_source.open_section(offset, len)?;
         let part = multipart::Part::reader_with_length(chunk_reader, len).file_name("file");
         let form = multipart::Form::new().part("file", part);
 
@@ -951,6 +979,10 @@ impl Uploader for BaiduPanUploader {
         true
     }
 
+    fn digest_requirements(&self) -> DigestRequirements {
+        DigestRequirements::BAIDU
+    }
+
     fn upload_with_digests(
         &mut self,
         file_path: &Path,
@@ -961,8 +993,40 @@ impl Uploader for BaiduPanUploader {
     }
 }
 
+fn is_trusted_baidu_upload_server(raw: &str, allow_loopback_http: bool) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.cannot_be_a_base()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    match parsed.scheme() {
+        "https" => {
+            host_lower == "baidupcs.com"
+                || host_lower.ends_with(".baidupcs.com")
+                || host_lower == "baidu.com"
+                || host_lower.ends_with(".baidu.com")
+        }
+        "http" if allow_loopback_http => {
+            matches!(host_lower.as_str(), "127.0.0.1" | "localhost")
+        }
+        _ => false,
+    }
+}
+
 fn build_url(base: &str, query: &[(&str, &str)]) -> Result<Url> {
-    let mut url = Url::parse(base)?;
+    let mut url = Url::parse(base)
+        .map_err(|_| UploadError::Protocol(format!("invalid Baidu URL: {}", redact_url(base))))?;
     {
         let mut pairs = url.query_pairs_mut();
         for (k, v) in query {
@@ -1031,7 +1095,7 @@ fn classify_baidu_errno(errno: i32, context: &str) -> UploadError {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
@@ -1446,5 +1510,45 @@ mod tests {
         assert!(reqs.iter().any(|r| r.target == "/oauth/token"));
         let saved = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(saved.contains("fresh-tok"));
+    }
+
+    #[test]
+    fn trusted_baidu_upload_server_rejects_third_party_and_query_tricks() {
+        assert!(is_trusted_baidu_upload_server(
+            "https://c3.pcs.baidu.com",
+            false
+        ));
+        assert!(is_trusted_baidu_upload_server(
+            "https://d.baidupcs.com/",
+            false
+        ));
+        assert!(!is_trusted_baidu_upload_server(
+            "https://evil.example.com",
+            false
+        ));
+        assert!(!is_trusted_baidu_upload_server(
+            "https://notbaidupcs.com",
+            false
+        ));
+        assert!(!is_trusted_baidu_upload_server(
+            "https://c3.pcs.baidu.com?leak=1",
+            false
+        ));
+        assert!(!is_trusted_baidu_upload_server(
+            "https://user@c3.pcs.baidu.com",
+            false
+        ));
+        assert!(!is_trusted_baidu_upload_server(
+            "http://c3.pcs.baidu.com",
+            false
+        ));
+        assert!(!is_trusted_baidu_upload_server(
+            "http://127.0.0.1:8080",
+            false
+        ));
+        assert!(is_trusted_baidu_upload_server(
+            "http://127.0.0.1:8080",
+            true
+        ));
     }
 }

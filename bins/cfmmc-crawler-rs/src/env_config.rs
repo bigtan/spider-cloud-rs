@@ -1,13 +1,14 @@
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use serde::Deserialize;
-use spider_common::fs::{parse_normalized_date, validate_safe_name};
+use spider_common::fs::{
+    parse_normalized_date, validate_https_or_loopback_url, validate_safe_name,
+};
 use spider_notify::config::NotifierConfig;
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use tracing::debug;
-use url::Url;
 use zeroize::Zeroize;
 
 #[derive(Clone, Default, Deserialize)]
@@ -228,7 +229,7 @@ impl Config {
             if self.baidu_ocr.secret_key.trim().is_empty() {
                 bail!("baidu_ocr.secret_key (or BAIDU_OCR_SECRET_KEY) is required for Baidu OCR");
             }
-            validate_https_or_local_url(&self.baidu_ocr.url, "baidu_ocr.url")?;
+            validate_https_or_loopback_url(&self.baidu_ocr.url, "baidu_ocr.url")?;
         }
 
         if self.captcha.provider.uses_onnx() {
@@ -295,21 +296,6 @@ pub(crate) fn redact_secret(secret: &str) -> &'static str {
     } else {
         "[REDACTED]"
     }
-}
-
-fn validate_https_or_local_url(raw_url: &str, field_name: &str) -> Result<()> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() {
-        bail!("{field_name} must not be empty");
-    }
-    let parsed = Url::parse(trimmed).with_context(|| format!("Invalid {field_name}"))?;
-    let is_https = parsed.scheme() == "https";
-    let is_local_http = parsed.scheme() == "http"
-        && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
-    if !is_https && !is_local_http {
-        bail!("{field_name} must use https:// (or http://localhost / 127.0.0.1)");
-    }
-    Ok(())
 }
 
 fn default_baidu_ocr_url() -> String {

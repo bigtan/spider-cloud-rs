@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use spider_common::archive::ArchiveFormat;
-use spider_common::fs::parse_normalized_date;
+use spider_common::archive::{ArchiveFormat, validate_archive_options};
+use spider_common::fs::{normalize_opt_secret, parse_normalized_date};
 use spider_common::template::TemplateContext;
 use spider_notify::config::NotifierConfig;
 use spider_uploader::config::UploadersConfig;
@@ -111,14 +111,14 @@ impl Config {
     /// Resolve the date, normalize blank strings, fill defaults, and expand
     /// `{date}` / `{server_location}` placeholders.
     pub fn finalize(&mut self) -> Result<()> {
-        normalize_opt_string(&mut self.custom_date);
-        normalize_opt_string(&mut self.archive.upload_path);
-        normalize_opt_string(&mut self.files.pattern);
-        normalize_opt_string(&mut self.files.upload_path);
-        normalize_opt_string(&mut self.uploader.baidu.archive_upload_path);
-        normalize_opt_string(&mut self.uploader.baidu.files_upload_path);
-        normalize_opt_string(&mut self.uploader.cloud189.archive_upload_path);
-        normalize_opt_string(&mut self.uploader.cloud189.files_upload_path);
+        normalize_opt_secret(&mut self.custom_date);
+        normalize_opt_secret(&mut self.archive.upload_path);
+        normalize_opt_secret(&mut self.files.pattern);
+        normalize_opt_secret(&mut self.files.upload_path);
+        normalize_opt_secret(&mut self.uploader.baidu.archive_upload_path);
+        normalize_opt_secret(&mut self.uploader.baidu.files_upload_path);
+        normalize_opt_secret(&mut self.uploader.cloud189.archive_upload_path);
+        normalize_opt_secret(&mut self.uploader.cloud189.files_upload_path);
 
         if self.server_location.trim().is_empty() {
             self.server_location = default_server_location();
@@ -169,8 +169,11 @@ impl Config {
             self.date = parsed_date.format("%Y%m%d").to_string();
         }
 
-        if self.upload_mode.needs_archive() && !self.archive.output.trim().is_empty() {
-            ArchiveFormat::from_path(Path::new(&self.archive.output))?;
+        if self.upload_mode.needs_archive() {
+            validate_archive_options(self.archive.level, self.archive.threads)?;
+            if !self.archive.output.trim().is_empty() {
+                ArchiveFormat::from_path(Path::new(&self.archive.output))?;
+            }
         }
 
         self.uploader.resolve_and_validate()?;
@@ -234,12 +237,6 @@ fn non_empty_opt(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-}
-
-fn normalize_opt_string(opt: &mut Option<String>) {
-    if opt.as_ref().is_some_and(|s| s.trim().is_empty()) {
-        *opt = None;
-    }
 }
 
 fn default_server_location() -> String {

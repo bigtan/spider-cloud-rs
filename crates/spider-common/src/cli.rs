@@ -1,4 +1,5 @@
 use crate::Result;
+use std::ffi::OsString;
 
 /// Parsed command-line options common to all spider-cloud binaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +15,28 @@ pub enum CliAction {
     Run(CliArgs),
     PrintHelp(String),
     PrintVersion(String),
+}
+
+/// Parse OS command-line arguments (excluding `argv[0]`) without panicking on non-UTF-8 inputs.
+pub fn parse_cli_os<I, S>(bin_name: &str, version: &str, about: &str, args: I) -> Result<CliAction>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut utf8_args = Vec::new();
+    for raw in args {
+        let os: OsString = raw.into();
+        match os.into_string() {
+            Ok(s) => utf8_args.push(s),
+            Err(bad) => {
+                anyhow::bail!(
+                    "Command-line argument is not valid UTF-8: {:?}",
+                    bad.to_string_lossy()
+                );
+            }
+        }
+    }
+    parse_cli(bin_name, version, about, utf8_args)
 }
 
 /// Parse CLI arguments (excluding `argv[0]`), supporting `-h`/`--help`, `-V`/`--version`,
@@ -192,5 +215,11 @@ mod tests {
         assert!(parse_cli("tool", "0.2.0", "desc", ["--bogus"]).is_err());
         assert!(parse_cli("tool", "0.2.0", "desc", ["--date"]).is_err());
         assert!(parse_cli("tool", "0.2.0", "desc", ["--config"]).is_err());
+    }
+
+    #[test]
+    fn parse_cli_os_handles_os_strings_gracefully() {
+        let action = parse_cli_os("tool", "0.2.0", "desc", [OsString::from("--dry-run")]).unwrap();
+        assert!(matches!(action, CliAction::Run(a) if a.dry_run));
     }
 }
